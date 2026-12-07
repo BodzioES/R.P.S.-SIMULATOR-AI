@@ -182,6 +182,12 @@ situations caused by its own mistakes. On the RTX 5090 this alone gives **K/D �
 After that, the critic learns alone for 20 iterations, so random advantages from a fresh critic
 don't wreck the copied strategy. Then normal PPO tries to improve on the bot. The imitated model
 is evaluated first and becomes the first `best_model.pt`, so a run can never end below that level.
+
+During the first half of PPO a **"leash" to the bot (kickstarting)** stays on: the loss gets an
+extra term `w · |actor mean − bot move|²`, with `w` going linearly from 1 to 0. The policy can still
+change, but only where the reward clearly pays for it, not by accident in the first iterations.
+Without it, a run fell from K/D 1.14 to 0.66 against the bot within ~100 iterations. The log shows
+`od bota` (distance from the bot's moves) and its current weight.
 `--imitation-steps 0` starts from scratch.
 
 ### How the training runs on the GPU

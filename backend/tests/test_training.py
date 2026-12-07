@@ -122,3 +122,13 @@ def test_imitation_learns_to_copy_the_bot():
 def test_imitation_result_is_recorded(tiny_run):
     cfg = json.loads((tiny_run / "tiny" / "config.json").read_text())
     assert cfg["results"]["imitation"]["steps"] == 5
+
+
+def test_kickstart_weight_decays_to_zero():
+    from app.ai.train import kickstart_weight
+
+    assert kickstart_weight(0, 100, 1.0, 0.5) == pytest.approx(1.0)
+    assert kickstart_weight(25, 100, 1.0, 0.5) == pytest.approx(0.5)
+    assert kickstart_weight(50, 100, 1.0, 0.5) == 0.0
+    assert kickstart_weight(90, 100, 1.0, 0.5) == 0.0
+    assert kickstart_weight(0, 100, 0.0, 0.5) == 0.0

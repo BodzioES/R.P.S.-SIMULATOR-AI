@@ -65,6 +65,11 @@ class TrainConfig:
     imitation_steps: int = 3000        # start od nasladowania bota (0 = start od zera)
     imitation_lr: float = 1e-3
     critic_warmup_iters: int = 20      # po imitacji: najpierw sam krytyk, aktor czeka
+    # "smycz" do bota (kickstarting): kara za odchodzenie od ruchu bota, wygaszana liniowo do 0
+    # w pierwszych kickstart_decay_frac treningu. Model zmienia strategie tylko, gdy nagroda
+    # wyraznie na tym zyskuje, a nie przypadkiem w pierwszych iteracjach PPO.
+    kickstart_coef: float = 1.0
+    kickstart_decay_frac: float = 0.5
     hidden: list = field(default_factory=lambda: [256, 256])
     eval_every_steps: int = 2_000_000  # kroki gry miedzy ewaluacjami
     eval_games_per_type: int = 64
@@ -100,6 +105,13 @@ def compute_gae(rew, val, done, next_val, gamma, lam):
         last = delta + gamma * lam * not_done * last
         adv[t] = last
     return adv
+
+
+def kickstart_weight(it: int, n_iters: int, coef: float, decay_frac: float) -> float:
+    """Waga kary za odchodzenie od bota w iteracji `it`: coef na starcie, liniowo do 0."""
+    if coef <= 0 or decay_frac <= 0:
+        return 0.0
+    return coef * max(0.0, 1.0 - it / (decay_frac * n_iters))
 
 
 def _now():
@@ -323,7 +335,8 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
             explained_var = 1 - (v_ret - v_val).var() / v_ret.var().clamp(min=1e-8)
         mb_size = max(1, len(valid) // tcfg.n_minibatches)
         kl_sum = torch.zeros((), device=device)
-        losses = torch.zeros(4, device=device)  # pg, value, entropia, clipfrac
+        losses = torch.zeros(5, device=device)  # pg, value, entropia, clipfrac, odleglosc od bota
+        ks_w = kickstart_weight(it, n_iters, tcfg.kickstart_coef, tcfg.kickstart_decay_frac)
         n_mb = 0
         for epoch in range(tcfg.n_epochs):
             perm = valid[torch.randperm(len(valid), device=device)]
@@ -341,10 +354,11 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                 pg_loss = torch.max(-a * ratio, -a * ratio.clamp(1 - tcfg.clip_range, 1 + tcfg.clip_range)).mean()
                 v_loss = 0.5 * (value - b_ret[idx]).pow(2).mean()
                 entropy = dist.entropy().sum(-1).mean()
+                bot_gap = (dist.mean - heuristic_bot.act(b_obs[idx])).pow(2).sum(-1).mean()
                 if it < warmup_iters:
                     loss = tcfg.vf_coef * v_loss  # rozgrzewka: aktor (po imitacji) czeka na krytyka
                 else:
-                    loss = pg_loss + tcfg.vf_coef * v_loss - tcfg.ent_coef * entropy
+                    loss = pg_loss + tcfg.vf_coef * v_loss - tcfg.ent_coef * entropy + ks_w * bot_gap
 
                 optim.zero_grad(set_to_none=True)
                 loss.backward()
@@ -356,7 +370,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                     kl_epoch += kl
                     kl_sum += kl
                     losses += torch.stack([pg_loss, v_loss, entropy,
-                                           ((ratio - 1).abs() > tcfg.clip_range).float().mean()])
+                                           ((ratio - 1).abs() > tcfg.clip_range).float().mean(), bot_gap])
                 n_mb += 1
             if tcfg.target_kl and float(kl_epoch) / tcfg.n_minibatches > tcfg.target_kl:
                 break  # jedna synchronizacja na epoke
@@ -378,6 +392,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                 "train/policy_loss": l[0], "train/value_loss": l[1], "train/entropy": l[2],
                 "train/clip_fraction": l[3], "train/approx_kl": float(kl_sum) / n_mb,
                 "train/explained_variance": float(explained_var),
+                "train/bot_gap": l[4], "train/kickstart_weight": ks_w,
                 "train/learning_rate": lr, "train/action_std": float(model.log_std.detach().exp().mean()),
                 "time/samples_per_sec": sps * N,
             }
@@ -388,7 +403,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                   f"nagroda/agent {row['rollout/ep_rew_mean']:7.2f} | rozstrzygniete {row['game/decisive_rate']:.2f} "
                   f"| dlugosc {row['game/mean_length']:5.0f} | kl {row['train/approx_kl']:.4f} "
                   f"| std {row['train/action_std']:.2f} | krytyk: ev {row['train/explained_variance']:+.2f}, "
-                  f"loss {row['train/value_loss']:.3f}", flush=True)
+                  f"loss {row['train/value_loss']:.3f} | od bota {l[4]:.3f} (waga {ks_w:.2f})", flush=True)
             stats.zero_()
 
         if game_steps >= next_eval:
