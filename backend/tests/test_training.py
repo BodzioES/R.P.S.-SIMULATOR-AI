@@ -105,3 +105,20 @@ def test_heuristic_bot_beats_random_and_ties_itself():
 def test_combined_score_needs_both():
     assert combined_score(4.0, 1.0) == pytest.approx(2.0)
     assert combined_score(4.0, 0.0) == 0.0
+
+
+def test_imitation_learns_to_copy_the_bot():
+    from app.ai.imitation import pretrain_from_bot
+    from app.ai.model import ActorCritic
+
+    torch.manual_seed(0)
+    model = ActorCritic(SMALL.obs_dim, [64, 64])
+    history = pretrain_from_bot(model, SMALL, RewardConfig(), "cpu", steps=600, n_games=64, log_every=10**9)
+    assert history[-1][1] < 0.5 * history[0][1]  # blad wzgledem bota spada co najmniej o polowe
+    kd = evaluate_vs_random(lambda o: model.act(o, True), SMALL, RewardConfig(), games_per_type=40)["kd"]
+    assert kd > 2.0  # skopiowana strategia wyraznie bije losowych
+
+
+def test_imitation_result_is_recorded(tiny_run):
+    cfg = json.loads((tiny_run / "tiny" / "config.json").read_text())
+    assert cfg["results"]["imitation"]["steps"] == 5

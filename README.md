@@ -168,6 +168,19 @@ python evaluate.py --name rps-2.0                              # K/D vs random, 
 **Units.** A *game step* moves every agent of one game once. Every agent is one training sample,
 so 32M game steps × 30 agents ≈ 1B samples.
 
+### Step 0: imitate the bot, then improve with PPO
+
+A training run first spends ~30 s on **imitation learning**: the actor learns, as plain supervised
+learning, to reproduce the heuristic bot's move for each observation (MSE). The network executes
+more and more of the moves itself (0 → 70 %, DAgger-style), so it also learns what to do in
+situations caused by its own mistakes. On the RTX 5090 this alone gives **K/D ≈ 5.0 vs random and
+≈ 1.1 vs the bot**. Every pure-PPO run from scratch had plateaued at ≈ 0.6–0.9.
+
+After that, the critic learns alone for 20 iterations, so random advantages from a fresh critic
+don't wreck the copied strategy. Then normal PPO tries to improve on the bot. The imitated model
+is evaluated first and becomes the first `best_model.pt`, so a run can never end below that level.
+`--imitation-steps 0` starts from scratch.
+
 ### How the training runs on the GPU
 
 Nothing goes back to the CPU during training except a few numbers for the logs.

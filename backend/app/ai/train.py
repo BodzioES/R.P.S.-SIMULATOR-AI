@@ -15,6 +15,10 @@ jedna losowa frakcja gra siecia, a dwie pozostale botem (losowym albo heurystycz
 tylko z ruchow agentow, ktorymi sama sterowala. Sam self-play dryfowal: model dopasowywal sie do
 wlasnych kopii i gral coraz gorzej przeciw komukolwiek innemu.
 
+Start od nasladowania bota (imitation_steps): zanim ruszy PPO, aktor uczy sie kopiowac bota
+heurystycznego (app/ai/imitation.py). Potem przez critic_warmup_iters iteracji uczy sie tylko krytyk,
+zeby swiezy krytyk nie popsul dobrego aktora losowymi przewagami. Dalej zwykle PPO.
+
 Koniec czasu (episode_length) jest traktowany jak zwykly koniec epizodu: agent widzi w obserwacji
 ile czasu zostalo, wiec limit czasu jest czescia gry, a nie sztucznym ucieciem.
 """
@@ -31,6 +35,7 @@ from ..config import CHECKPOINT_FORMAT, OBS_VERSION, EnvConfig, RewardConfig
 from ..env.core import RPSBatch
 from .bots import HeuristicPolicy
 from .evaluate import combined_score, evaluate_self_play, evaluate_vs_heuristic, evaluate_vs_random
+from .imitation import pretrain_from_bot
 from .model import ActorCritic
 from .policies import RandomPolicy
 
@@ -55,6 +60,9 @@ class TrainConfig:
     max_grad_norm: float = 0.5
     log_std_init: float = -0.5         # poczatkowy szum akcji: std ~0.6
     opponent_mix: list = field(default_factory=lambda: [0.5, 0.25, 0.25])  # self-play, losowi, bot
+    imitation_steps: int = 3000        # start od nasladowania bota (0 = start od zera)
+    imitation_lr: float = 1e-3
+    critic_warmup_iters: int = 20      # po imitacji: najpierw sam krytyk, aktor czeka
     hidden: list = field(default_factory=lambda: [256, 256])
     eval_every_steps: int = 2_000_000  # kroki gry miedzy ewaluacjami
     eval_games_per_type: int = 64
@@ -244,6 +252,15 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
               f"(cel > 1.0) | wynik {score:.2f} | self-play: rozstrzygniete {sp['decisive_rate']:.2f}, "
               f"dlugosc {sp['mean_length']:.0f}{'  <- nowy najlepszy' if improved else ''}", flush=True)
 
+    if not resume and tcfg.imitation_steps > 0:
+        print(f"Imitacja bota: {tcfg.imitation_steps} krokow uczenia nadzorowanego...")
+        history = pretrain_from_bot(model, env_cfg, reward_cfg, device, tcfg.imitation_steps,
+                                    n_games=G, lr=tcfg.imitation_lr, seed=tcfg.seed + 3, autocast=autocast)
+        writer.update_results(imitation={"steps": tcfg.imitation_steps, "loss": history})
+        evaluate()  # punkt startowy: model po imitacji (zwykle ~ poziom bota) staje sie pierwszym best_model
+        print()
+    warmup_iters = tcfg.critic_warmup_iters if not resume and tcfg.imitation_steps > 0 else 0
+
     t0, t_log, steps_log = time.time(), time.time(), game_steps
     next_eval = game_steps + tcfg.eval_every_steps
     lr0, lr_min = tcfg.learning_rate, tcfg.learning_rate * tcfg.lr_final_frac
@@ -322,7 +339,10 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                 pg_loss = torch.max(-a * ratio, -a * ratio.clamp(1 - tcfg.clip_range, 1 + tcfg.clip_range)).mean()
                 v_loss = 0.5 * (value - b_ret[idx]).pow(2).mean()
                 entropy = dist.entropy().sum(-1).mean()
-                loss = pg_loss + tcfg.vf_coef * v_loss - tcfg.ent_coef * entropy
+                if it < warmup_iters:
+                    loss = tcfg.vf_coef * v_loss  # rozgrzewka: aktor (po imitacji) czeka na krytyka
+                else:
+                    loss = pg_loss + tcfg.vf_coef * v_loss - tcfg.ent_coef * entropy
 
                 optim.zero_grad(set_to_none=True)
                 loss.backward()

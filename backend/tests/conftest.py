@@ -14,7 +14,8 @@ def tiny_train_config(**kw):
     from app.ai.train import TrainConfig
 
     base = dict(total_steps=320, n_games=4, n_steps=8, n_minibatches=2, n_epochs=1, hidden=[16],
-                eval_every_steps=160, eval_games_per_type=2, log_every_iters=1, device="cpu")
+                eval_every_steps=160, eval_games_per_type=2, log_every_iters=1, device="cpu",
+                imitation_steps=5, critic_warmup_iters=1)
     return TrainConfig(**{**base, **kw})
 
 

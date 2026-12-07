@@ -26,6 +26,8 @@ def main():
     p.add_argument("--rollout", type=int, default=train_d.n_steps, help="kroki na iteracje PPO")
     p.add_argument("--eval-every", type=int, default=train_d.eval_every_steps, help="kroki gry miedzy ewaluacjami")
     p.add_argument("--lr", type=float, default=train_d.learning_rate)
+    p.add_argument("--imitation-steps", type=int, default=train_d.imitation_steps,
+                   help="start od nasladowania bota (0 = start od zera)")
     p.add_argument("--device", default=train_d.device, choices=["auto", "cuda", "cpu"])
     p.add_argument("--seed", type=int, default=train_d.seed)
     # warunki gry (ignorowane przy --resume)
@@ -38,7 +40,7 @@ def main():
     env_cfg = EnvConfig(board_size=a.board_size, agents_per_type=a.agents_per_type,
                         episode_length=a.episode_length, speed=a.speed)
     tcfg = TrainConfig(total_steps=a.steps, n_games=a.games, n_steps=a.rollout, eval_every_steps=a.eval_every,
-                       learning_rate=a.lr, device=a.device, seed=a.seed)
+                       learning_rate=a.lr, imitation_steps=a.imitation_steps, device=a.device, seed=a.seed)
     train(a.name, env_cfg, RewardConfig(), tcfg, resume=a.resume)
 
 
