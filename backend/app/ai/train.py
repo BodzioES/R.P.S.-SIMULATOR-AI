@@ -10,6 +10,11 @@ Petla jednej iteracji:
 
 Jednostki:  krok gry = jedna klatka jednej gry;  probka = jeden agent w jednym kroku gry.
 
+Mieszani przeciwnicy (opponent_mix): czesc gier to self-play (wszyscy graja siecia), a w reszcie
+jedna losowa frakcja gra siecia, a dwie pozostale botem (losowym albo heurystycznym). Siec uczy sie
+tylko z ruchow agentow, ktorymi sama sterowala. Sam self-play dryfowal: model dopasowywal sie do
+wlasnych kopii i gral coraz gorzej przeciw komukolwiek innemu.
+
 Koniec czasu (episode_length) jest traktowany jak zwykly koniec epizodu: agent widzi w obserwacji
 ile czasu zostalo, wiec limit czasu jest czescia gry, a nie sztucznym ucieciem.
 """
@@ -24,8 +29,10 @@ import torch
 
 from ..config import CHECKPOINT_FORMAT, OBS_VERSION, EnvConfig, RewardConfig
 from ..env.core import RPSBatch
-from .evaluate import evaluate_self_play, evaluate_vs_random
+from .bots import HeuristicPolicy
+from .evaluate import combined_score, evaluate_self_play, evaluate_vs_heuristic, evaluate_vs_random
 from .model import ActorCritic
+from .policies import RandomPolicy
 
 
 @dataclass
@@ -37,13 +44,14 @@ class TrainConfig:
     n_epochs: int = 5
     learning_rate: float = 3e-4
     lr_final_frac: float = 0.1         # lr maleje liniowo do 10% wartosci poczatkowej
-    ent_coef: float = 0.001
+    ent_coef: float = 0.005
     clip_range: float = 0.2
     gae_lambda: float = 0.95
     target_kl: float = 0.03            # przerwij epoki, gdy polityka zmienia sie za mocno
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     log_std_init: float = -0.5         # poczatkowy szum akcji: std ~0.6
+    opponent_mix: list = field(default_factory=lambda: [0.5, 0.25, 0.25])  # self-play, losowi, bot
     hidden: list = field(default_factory=lambda: [256, 256])
     eval_every_steps: int = 2_000_000  # kroki gry miedzy ewaluacjami
     eval_games_per_type: int = 64
@@ -132,7 +140,6 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
     G, N, T, D = tcfg.n_games, env_cfg.num_agents, tcfg.n_steps, env_cfg.obs_dim
     E = G * N                                   # liczba agentow liczonych naraz
     batch = T * E
-    mb_size = batch // tcfg.n_minibatches
     n_iters = max(1, math.ceil(tcfg.total_steps / tcfg.steps_per_iter))
     gamma, lam = reward_cfg.gamma, tcfg.gae_lambda
 
@@ -163,7 +170,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
             "training": {**asdict(tcfg), "device": str(device), "gamma": gamma},
             "results": {},
         })
-    best_kd = writer.data.get("results", {}).get("best_kd", -1.0)
+    best_score = writer.data.get("results", {}).get("best_score", -1.0)
     tb = _tensorboard(log_dir, run_name)
 
     env = RPSBatch(env_cfg, reward_cfg, n_games=G, device=device, seed=tcfg.seed, auto_reset=True)
@@ -175,6 +182,22 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
     buf_val = torch.zeros(T, E, device=device)
     buf_rew = torch.zeros(T, E, device=device)
     buf_done = torch.zeros(T, E, device=device)
+    buf_learn = torch.zeros(T, E, dtype=torch.bool, device=device)  # czy agentem sterowala siec
+
+    # przeciwnicy: tryb gry (0 = self-play, 1 = losowi, 2 = bot) i frakcja sieci, losowane przy starcie gry
+    mix_cdf = torch.tensor(tcfg.opponent_mix, device=device, dtype=torch.float32).cumsum(0)
+    mix_cdf = mix_cdf / mix_cdf[-1]
+    opp_gen = torch.Generator(device=device)
+    opp_gen.manual_seed(tcfg.seed + 1)
+    random_bot, heuristic_bot = RandomPolicy(tcfg.seed + 2), HeuristicPolicy(env_cfg)
+
+    def sample_opponents():
+        u = torch.rand(G, generator=opp_gen, device=device)
+        mode = (u[:, None] > mix_cdf[None, :-1]).sum(dim=1)
+        faction = torch.randint(0, 3, (G,), generator=opp_gen, device=device)
+        return mode, faction
+
+    game_mode, game_faction = sample_opponents()
 
     # statystyki zbierane na GPU (odczyt raz na log, bez spowalniania petli)
     ep_ret = torch.zeros(E, device=device)
@@ -188,36 +211,35 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
           f"({n_iters * batch:,} probek)\n")
 
     def evaluate():
-        nonlocal best_kd
+        nonlocal best_score
         model.eval()
-        act = lambda obs: model.act(obs, deterministic=True)
-        vs = evaluate_vs_random(act, env_cfg, reward_cfg, tcfg.eval_games_per_type, device)
-        vs_sto = evaluate_vs_random(lambda o: model.act(o, deterministic=False), env_cfg, reward_cfg,
-                                    tcfg.eval_games_per_type, device)
-        sp = evaluate_self_play(act, env_cfg, reward_cfg, 2 * tcfg.eval_games_per_type, device)
+        act = lambda obs: model.act(obs, deterministic=True)  # noqa: E731 - demo gra deterministycznie
+        n = tcfg.eval_games_per_type
+        vs_r = evaluate_vs_random(act, env_cfg, reward_cfg, n, device)
+        vs_h = evaluate_vs_heuristic(act, env_cfg, reward_cfg, n, device)
+        sp = evaluate_self_play(act, env_cfg, reward_cfg, 2 * n, device)
         model.train()
+        score = combined_score(vs_r["kd"], vs_h["kd"])
         model.save(run_dir / "model.pt")
         torch.save({"model": model.state_dict(), "optim": optim.state_dict(), "game_steps": game_steps},
                    run_dir / "train_state.pt")
-        # demo gra deterministycznie (srednia akcja), wiec po tym wybieramy najlepszy model
-        improved = vs["kd"] > best_kd
+        improved = score > best_score
         if improved:
-            best_kd = vs["kd"]
+            best_score = score
             model.save(run_dir / "best_model.pt")
-            writer.update_results(best_kd=vs["kd"], best_at_game_steps=game_steps,
-                                  best_vs_random=vs, best_self_play=sp)
-        writer.update_results(last_eval={"game_steps": game_steps, "vs_random": vs,
-                                         "vs_random_kd_stochastic": vs_sto["kd"], "self_play": sp},
+            writer.update_results(best_score=score, best_at_game_steps=game_steps, best_vs_random=vs_r,
+                                  best_vs_heuristic=vs_h, best_self_play=sp)
+        writer.update_results(last_eval={"game_steps": game_steps, "score": score, "vs_random": vs_r,
+                                         "vs_heuristic": vs_h, "self_play": sp},
                               game_steps=game_steps, updated=_now())
         if tb:
-            for k, v in vs.items():
-                tb.add_scalar(f"eval/vs_random_{k}", v, game_steps)
-            tb.add_scalar("eval/vs_random_kd_stochastic", vs_sto["kd"], game_steps)
-            for k, v in sp.items():
-                tb.add_scalar(f"eval/self_play_{k}", v, game_steps)
-        print(f"[eval] {game_steps:>13,} krokow gry | K/D vs losowi {vs['kd']:.2f} (stoch. {vs_sto['kd']:.2f}, "
-              f"losowy ~1.0) | self-play: rozstrzygniete {sp['decisive_rate']:.2f}, dlugosc "
-              f"{sp['mean_length']:.0f}{'  <- nowy najlepszy' if improved else ''}", flush=True)
+            tb.add_scalar("eval/score", score, game_steps)
+            for prefix, res in (("vs_random", vs_r), ("vs_heuristic", vs_h), ("self_play", sp)):
+                for k, v in res.items():
+                    tb.add_scalar(f"eval/{prefix}_{k}", v, game_steps)
+        print(f"[eval] {game_steps:>13,} krokow gry | K/D vs losowi {vs_r['kd']:.2f} | K/D vs bot {vs_h['kd']:.2f} "
+              f"(cel > 1.0) | wynik {score:.2f} | self-play: rozstrzygniete {sp['decisive_rate']:.2f}, "
+              f"dlugosc {sp['mean_length']:.0f}{'  <- nowy najlepszy' if improved else ''}", flush=True)
 
     t0, t_log, steps_log = time.time(), time.time(), game_steps
     next_eval = game_steps + tcfg.eval_every_steps
@@ -231,7 +253,8 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
         # ---- 1. rollout ----
         with torch.no_grad():
             for t in range(T):
-                obs = env.observe().reshape(E, D)
+                obs3 = env.observe()
+                obs = obs3.reshape(E, D)
                 buf_obs[t] = obs
                 with autocast():
                     dist = model.dist(obs)
@@ -240,18 +263,27 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                 buf_act[t] = action
                 buf_logp[t] = dist.log_prob(action).sum(-1)
 
-                rew, term, trunc, info = env.step(action.view(G, N, 2))
+                is_model = (game_mode[:, None] == 0) | (env.types == game_faction[:, None])  # (G, N)
+                bot = torch.where((game_mode == 1)[:, None, None], random_bot.act(obs3), heuristic_bot.act(obs3))
+                env_action = torch.where(is_model[..., None], action.view(G, N, 2), bot)
+                learn = is_model.reshape(E)
+                buf_learn[t] = learn
+
+                rew, term, trunc, info = env.step(env_action)
                 done = term | trunc
                 done_e = done.repeat_interleave(N)
                 buf_rew[t] = rew.reshape(E)
                 buf_done[t] = agent_life_ended(done, info["converted"]).reshape(E).float()
 
-                ep_ret += buf_rew[t]
+                ep_ret += buf_rew[t] * learn
                 stats += torch.stack([
-                    (ep_ret * done_e).sum(), done_e.sum().float(), done.sum().float(), term.sum().float(),
+                    (ep_ret * done_e).sum(), (done_e & learn).sum().float(), done.sum().float(), term.sum().float(),
                     (info["length"] * done).sum().float(), (info["episode_conversions"] * done).sum().float(),
                 ])
                 ep_ret *= ~done_e
+                new_mode, new_faction = sample_opponents()  # nowe gry dostaja nowych przeciwnikow
+                game_mode = torch.where(done, new_mode, game_mode)
+                game_faction = torch.where(done, new_faction, game_faction)
 
             # ---- 2. GAE ----
             with autocast():
@@ -262,11 +294,13 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
         # ---- 3. aktualizacja PPO ----
         b_obs, b_act, b_logp = buf_obs.reshape(batch, D), buf_act.reshape(batch, 2), buf_logp.reshape(batch)
         b_adv, b_ret = adv.reshape(batch), ret.reshape(batch)
+        valid = buf_learn.reshape(batch).nonzero().squeeze(1)  # tylko ruchy wykonane przez siec
+        mb_size = max(1, len(valid) // tcfg.n_minibatches)
         kl_sum = torch.zeros((), device=device)
         losses = torch.zeros(4, device=device)  # pg, value, entropia, clipfrac
         n_mb = 0
         for epoch in range(tcfg.n_epochs):
-            perm = torch.randperm(batch, device=device)
+            perm = valid[torch.randperm(len(valid), device=device)]
             kl_epoch = torch.zeros((), device=device)
             for start in range(0, mb_size * tcfg.n_minibatches, mb_size):
                 idx = perm[start:start + mb_size]
@@ -336,6 +370,6 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
         tb.close()
     mins = (time.time() - t0) / 60
     print(f"\nGotowe w {mins:.1f} min. Checkpoint: {run_dir.resolve()}")
-    print(f"Najlepsze K/D vs losowi: {best_kd:.2f} (best_model.pt, uzywany przez demo)")
+    print(f"Najlepszy wynik: {best_score:.2f} (best_model.pt, uzywany przez demo)")
     print(f"TensorBoard: tensorboard --logdir {Path(log_dir).resolve()}")
     return model

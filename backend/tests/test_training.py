@@ -3,7 +3,8 @@ import json
 import pytest
 import torch
 
-from app.ai.evaluate import evaluate_self_play, evaluate_vs_random
+from app.ai.bots import HeuristicPolicy
+from app.ai.evaluate import combined_score, evaluate_self_play, evaluate_vs_heuristic, evaluate_vs_random
 from app.ai.policies import CheckpointError, RandomPolicy, TrainedPolicy, list_runs
 from app.ai.train import train
 from app.config import EnvConfig, RewardConfig
@@ -24,7 +25,7 @@ def test_training_writes_complete_checkpoint(tiny_run):
     cfg = json.loads((run / "config.json").read_text())
     assert cfg["env"] == SMALL.to_dict()
     assert cfg["obs_dim"] == SMALL.obs_dim
-    assert "best_kd" in cfg["results"] and "finished" in cfg["results"]
+    assert "best_score" in cfg["results"] and "best_vs_heuristic" in cfg["results"] and "finished" in cfg["results"]
     assert [r["name"] for r in list_runs(tiny_run)] == ["tiny"]
 
 
@@ -93,3 +94,14 @@ def test_gae_does_not_leak_rewards_across_a_conversion():
     adv = compute_gae(rew, val, done, torch.zeros(1), gamma=0.99, lam=0.95)
     assert adv[0, 0] == pytest.approx(-1.0)  # zysk z nowego zycia nie "splaca" kary
     assert adv[1, 0] == pytest.approx(5.0)
+
+
+def test_heuristic_bot_beats_random_and_ties_itself():
+    bot = HeuristicPolicy(SMALL).act
+    assert evaluate_vs_random(bot, SMALL, RewardConfig(), games_per_type=60)["kd"] > 1.5
+    assert 0.7 < evaluate_vs_heuristic(bot, SMALL, RewardConfig(), games_per_type=60)["kd"] < 1.4
+
+
+def test_combined_score_needs_both():
+    assert combined_score(4.0, 1.0) == pytest.approx(2.0)
+    assert combined_score(4.0, 0.0) == 0.0

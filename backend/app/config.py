@@ -35,6 +35,11 @@ class EnvConfig:
     def obs_dim(self) -> int:
         return self.vision_k * NEIGHBOR_FEATURES + GLOBAL_FEATURES
 
+    @property
+    def radar_offset(self) -> int:
+        """Indeks radaru w obserwacji: [ofiara dx, dy, jest, drapieznik dx, dy, jest]."""
+        return self.vision_k * NEIGHBOR_FEATURES + 10
+
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -49,14 +54,15 @@ class RewardConfig:
     convert_bonus: float = 1.0       # za przejecie przeciwnika
     converted_penalty: float = 1.0   # za bycie przejetym
     draw_penalty: float = 1.0        # koniec czasu bez zwyciezcy
-    # shaping potencjalowy: phi = -w_prey * d_ofiary + w_pred * min(d_drapieznika, wzrok)
+    # shaping potencjalowy: phi = -w_prey * d_ofiary + w_pred * min(d_drapieznika, strefa_zagrozenia)
     shaping_coef: float = 1.0
     prey_weight: float = 1.0
     predator_weight: float = 1.0
+    danger_radius: float = 2.5       # ucieczka oplaca sie tylko, gdy drapieznik jest blisko
     gamma: float = 0.99              # musi byc rowne gamma z PPO
     # kary za unikanie gry
     wall_margin: float = 1.0
-    wall_penalty: float = 0.01
+    wall_penalty: float = 0.03
     corner_penalty: float = 0.05     # dodatkowo, gdy agent jest przy dwoch scianach naraz
     stagnation_alpha: float = 0.05   # pamiec srednia pozycji (~20 krokow)
     stagnation_radius: float = 1.0

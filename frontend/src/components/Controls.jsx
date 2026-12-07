@@ -6,6 +6,7 @@ export default function Controls({
   model,
   onModelChange,
   onStartRandom,
+  onStartBot,
   onStartTrained,
   onStop,
   onReset,
@@ -16,6 +17,9 @@ export default function Controls({
       <div className="control-group">
         <button onClick={onStartRandom} className="btn-random" disabled={!connected}>
           Start (Random)
+        </button>
+        <button onClick={onStartBot} className="btn-random" disabled={!connected}>
+          Start (Bot)
         </button>
         <button
           onClick={onStartTrained}

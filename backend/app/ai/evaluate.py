@@ -1,33 +1,39 @@
 """Ewaluacja polityk (wszystkie gry naraz, na CPU albo GPU).
 
-Glowna miara: K/D (przejecia / straty) agentow sterowanych modelem, gdy jedna frakcja
-gra modelem, a dwie pozostale losowo. Losowy gracz ma K/D ~ 1.0 (gra jest symetryczna),
-wiec wszystko powyzej 1.0 to realna umiejetnosc: model lapie ofiary i ucieka drapieznikom.
+Miara: K/D (przejecia / straty) agentow sterowanych modelem, gdy jedna frakcja gra modelem,
+a dwie pozostale przeciwnikiem. Liczymy ja przeciw dwom przeciwnikom:
+  - losowym:  latwy przeciwnik, dobry model powinien go wyraznie wykorzystywac,
+  - botowi heurystycznemu ("gon ofiare, uciekaj przed bliskim drapieznikiem"): kompetentny
+    przeciwnik. K/D > 1 oznacza, ze model gra lepiej niz ta prosta strategia.
+Wynik laczny (score) = srednia geometryczna obu K/D; po nim wybierany jest best_model.
+Gracz identyczny z przeciwnikiem ma K/D ~ 1.0 (gra jest symetryczna).
 
 Uwaga: koncowy udzial frakcji NIE jest dobra miara umiejetnosci. W RPS frakcja, ktora
 za szybko wytepi swoja ofiare, zostaje bez nikogo, kto trzymalby w szachu jej drapieznika,
 i zwykle przegrywa cala gre (paradoks RPS). Udzial jest logowany tylko informacyjnie.
 """
+import math
+
 import torch
 
 from ..config import EnvConfig, RewardConfig
 from ..env.core import RPSBatch
+from .bots import HeuristicPolicy
 from .policies import RandomPolicy
 
 
 @torch.no_grad()
-def play(act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_faction, device="cpu", seed=0):
+def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_faction, device="cpu", seed=0):
     """Rozgrywa G = len(model_faction) gier naraz, kazda do pierwszego konca.
 
     model_faction (G,): ktora frakcja w grze g gra modelem (-1 = wszystkie, self-play).
-    Pozostale frakcje graja losowo. Zwraca slownik tensorow per gra.
+    Pozostale frakcje gra opponent_act. Zwraca slownik tensorow per gra.
     """
     model_faction = torch.as_tensor(model_faction, device=device)
     G, N = len(model_faction), env_cfg.num_agents
     env = RPSBatch(env_cfg, reward_cfg, n_games=G, device=device, seed=seed)
-    rnd = RandomPolicy(seed)
     active = torch.ones(G, dtype=torch.bool, device=device)
-    kills = torch.zeros(G, 2, device=device)   # [model, losowi]
+    kills = torch.zeros(G, 2, device=device)   # [model, przeciwnik]
     deaths = torch.zeros(G, 2, device=device)
     length = torch.zeros(G, dtype=torch.long, device=device)
     winner = torch.full((G,), -1, dtype=torch.long, device=device)
@@ -38,7 +44,9 @@ def play(act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_faction, devic
     for _ in range(max_steps):  # stala liczba krokow -> zero synchronizacji z GPU w petli
         obs = env.observe()
         is_model = (model_faction[:, None] < 0) | (env.types == model_faction[:, None])  # (G, N)
-        actions = torch.where(is_model[..., None], act(obs.reshape(G * N, -1)).reshape(G, N, 2), rnd.act(obs))
+        flat = obs.reshape(G * N, -1)
+        actions = torch.where(is_model[..., None], act(flat).reshape(G, N, 2),
+                              opponent_act(flat).reshape(G, N, 2))
         _, term, trunc, info = env.step(actions)
         a = active[:, None]
         for col, who in ((0, is_model), (1, ~is_model)):
@@ -54,22 +62,36 @@ def play(act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_faction, devic
             "final": final, "conversions": conversions, "model_faction": model_faction}
 
 
-def evaluate_vs_random(act, env_cfg, reward_cfg, games_per_type=64, device="cpu", seed=10_000):
+def evaluate_vs(act, opponent_act, env_cfg, reward_cfg, games_per_type=64, device="cpu", seed=10_000):
     faction = torch.arange(3 * games_per_type, device=device) % 3
-    res = play(act, env_cfg, reward_cfg, faction, device, seed)
+    res = play(act, opponent_act, env_cfg, reward_cfg, faction, device, seed)
     k, d = res["kills"].sum(dim=0), res["deaths"].sum(dim=0)
     share = res["final"].gather(1, faction[:, None]).squeeze(1).float() / env_cfg.num_agents
     return {
         "kd": float(k[0] / d[0].clamp(min=1)),
-        "kd_random": float(k[1] / d[1].clamp(min=1)),
+        "kd_opponent": float(k[1] / d[1].clamp(min=1)),
         "kills_per_game": float(k[0] / len(faction)),
         "share": float(share.mean()),
         "win_rate": float((res["winner"] == faction).float().mean()),
     }
 
 
+def evaluate_vs_random(act, env_cfg, reward_cfg, games_per_type=64, device="cpu", seed=10_000):
+    return evaluate_vs(act, RandomPolicy(seed).act, env_cfg, reward_cfg, games_per_type, device, seed)
+
+
+def evaluate_vs_heuristic(act, env_cfg, reward_cfg, games_per_type=64, device="cpu", seed=30_000):
+    bot = HeuristicPolicy(env_cfg).act
+    return evaluate_vs(act, bot, env_cfg, reward_cfg, games_per_type, device, seed)
+
+
+def combined_score(kd_random: float, kd_heuristic: float) -> float:
+    """Srednia geometryczna: model musi byc dobry przeciw obu, nie tylko jednemu."""
+    return math.sqrt(max(kd_random, 0.0) * max(kd_heuristic, 0.0))
+
+
 def evaluate_self_play(act, env_cfg, reward_cfg, n_games=64, device="cpu", seed=20_000):
-    res = play(act, env_cfg, reward_cfg, torch.full((n_games,), -1), device, seed)
+    res = play(act, act, env_cfg, reward_cfg, torch.full((n_games,), -1), device, seed)
     return {
         "decisive_rate": float((res["winner"] >= 0).float().mean()),
         "mean_length": float(res["length"].float().mean()),

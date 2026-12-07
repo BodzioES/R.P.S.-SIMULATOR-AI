@@ -280,7 +280,7 @@ class RPSBatch:
         rc, cfg = self.rcfg, self.cfg
         b = cfg.board_size
         prey = torch.where(torch.isfinite(geo.prey_d), -rc.prey_weight * geo.prey_d / b, 0.0)
-        pred = rc.predator_weight * geo.pred_d.clamp(max=cfg.vision_radius) / b  # inf -> wzrok
+        pred = rc.predator_weight * geo.pred_d.clamp(max=rc.danger_radius) / b  # inf -> bezpiecznie
         return prey + pred
 
     def _build_obs(self, pos, types, steps, geo):

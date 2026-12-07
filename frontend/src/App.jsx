@@ -31,6 +31,7 @@ export default function App() {
         model={model}
         onModelChange={setModel}
         onStartRandom={() => send({ cmd: "start", mode: "random", model })}
+        onStartBot={() => send({ cmd: "start", mode: "heuristic", model })}
         onStartTrained={() => send({ cmd: "start", mode: "trained", model })}
         onStop={() => send({ cmd: "stop" })}
         onReset={() => send({ cmd: "reset" })}
@@ -53,10 +54,16 @@ export default function App() {
                   : "-"}
               </span>
             </p>
-            {modelInfo?.results?.best_kd != null && (
+            {modelInfo?.results?.best_vs_random && (
               <p>
                 <strong>model K/D vs random</strong>
-                <span>{modelInfo.results.best_kd.toFixed(2)} (random ≈ 1.00)</span>
+                <span>{modelInfo.results.best_vs_random.kd.toFixed(2)} (random ≈ 1.00)</span>
+              </p>
+            )}
+            {modelInfo?.results?.best_vs_heuristic && (
+              <p>
+                <strong>model K/D vs bot</strong>
+                <span>{modelInfo.results.best_vs_heuristic.kd.toFixed(2)} (&gt; 1.00 = beats the bot)</span>
               </p>
             )}
           </div>

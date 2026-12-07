@@ -61,8 +61,8 @@ Observation per agent (`obs_dim = 5·K + 17`, with K = 8 → 57 numbers, all in 
 |---|---|---|
 | Converted an enemy | **+1** (shared within the attacking group) | the actual goal |
 | Got converted | **−1** | teaches escaping |
-| Potential-based shaping: `F = γ·Φ(s') − Φ(s)`, `Φ = −d(prey) + min(d(predator), vision)` (scaled by board size) | small | points toward prey and away from predators. It provably does not change the optimal policy (Ng et al., 1999), so it cannot be "farmed". |
-| Near a wall / in a corner | −0.01 / −0.06 | no hiding in corners |
+| Potential-based shaping: `F = γ·Φ(s') − Φ(s)`, `Φ = −d(prey) + min(d(predator), 2.5)` (scaled by board size) | small | points toward prey, and away from a predator **only when it is close** (danger radius 2.5). It provably does not change the optimal policy (Ng et al., 1999), so it cannot be "farmed". |
+| Near a wall / in a corner | −0.03 / −0.08 | no hiding in corners |
 | Not moving (position stays near its ~20-step average) | −0.02 | no camping |
 | Draw (time ran out) | −1 | games should get decided |
 
@@ -70,6 +70,26 @@ Observation per agent (`obs_dim = 5·K + 17`, with K = 8 → 57 numbers, all in 
 network learns that being eaten is almost free, because a converted agent immediately joins the
 stronger group and keeps scoring as its new team, so it never learns to run from predators. The
 first full run without this rule fell to K/D ≈ 0.67, worse than random.
+
+### Training opponents: self-play + bots
+
+Pure self-play drifted. Measured on saved checkpoints, the model learned to run from predators
+*all the time* (not only when they were close), spent 66 % of its time pressed against walls, and
+got **worse** against every other opponent the longer it trained (K/D vs the bot 0.94 → 0.78).
+It was adapting to its own copies instead of learning to play.
+
+So every new game picks its opponents (`opponent_mix`, default 50 / 25 / 25 %):
+
+| Game type | Who plays |
+|---|---|
+| Self-play | all three factions = the network |
+| vs random | one random faction = the network, the other two move randomly |
+| vs bot | one random faction = the network, the other two = the heuristic bot |
+
+The network only learns from moves it made itself (bot moves are masked out of the PPO loss).
+The heuristic bot (`app/ai/bots.py`) is two rules: *chase the nearest prey; if a predator is
+closer than 3, run from it.* It uses the same observation as the network, so it has no extra
+information.
 
 All values sit in roughly [−1, 1] per step, so no reward normalisation is needed.
 
@@ -81,15 +101,23 @@ agents with one averaged reward, so nobody competed and the model only worked fo
 There is **no per-team "win" bonus**. When a game ends, every agent belongs to the winning type, so
 the bonus would carry no information.
 
-### How a model is judged: K/D vs random
+### How a model is judged: K/D vs random and vs the bot
 
-In evaluation, one faction is played by the model and the other two move randomly. **K/D** =
-conversions made ÷ conversions suffered by model-controlled agents. A random agent scores ≈ 1.0.
+In evaluation, one faction is played by the model and the other two by an opponent. **K/D** =
+conversions made ÷ conversions suffered by model-controlled agents. Playing against an identical
+copy gives K/D ≈ 1.0. It is measured against two opponents:
+
+* **vs random**: an easy opponent. A good model should exploit it heavily (the bot gets ≈ 4–5 here).
+* **vs the heuristic bot**: a competent opponent. **K/D > 1.0 means the model plays better than
+  the hand-written strategy.** This is the real target.
+
+`score = √(K/D vs random × K/D vs bot)`. The geometric mean means the model must be good against
+both, not just one. `best_model.pt` is selected by this score.
 
 A faction's *final share* is **not** a good skill metric. In RPS a faction that wipes out its prey
 loses the only thing that kept its predator in check, and then usually loses the whole game
 (the "RPS paradox"). A hand-written "chase prey, flee predators closer than 3" heuristic reaches
-K/D ≈ 3.7 and still almost never wins. `best_model.pt` is therefore selected by K/D.
+K/D ≈ 4 against random agents and still almost never wins. Final share is only logged.
 
 ---
 
@@ -163,17 +191,19 @@ Every training run gets its own folder, `backend/checkpoints/<name>/`:
 
 | File | What |
 |---|---|
-| `config.json` | environment + reward config, hyperparameters, eval results (`best_kd`, `last_eval`, …); updated during training |
-| `best_model.pt` | the snapshot with the **highest K/D vs random** seen during this run; the demo plays this one |
+| `config.json` | environment + reward config, hyperparameters, eval results (`best_score`, `best_vs_random`, `best_vs_heuristic`, `last_eval`, …); updated during training |
+| `best_model.pt` | the snapshot with the **highest score** (K/D vs random × vs bot) seen during this run; the demo plays this one |
 | `model.pt` | the latest snapshot |
 | `train_state.pt` | model + optimizer, for `--resume` |
 
-Every `--eval-every` game steps (default 2M) the trainer plays 192 games (model faction vs two
-random factions, each faction in turn) and computes K/D. If it beats the run's best,
+Every `--eval-every` game steps (default 2M) the trainer plays 192 games vs random agents and
+192 games vs the bot (the model plays each faction in turn) and computes the score. If it beats
+the run's best,
 `best_model.pt` is overwritten. You can train as many runs as you like; they never overwrite
 each other. The demo lists all valid runs, and the **newest** one is the default model.
 
-What to watch in TensorBoard: `eval/vs_random_kd` (should climb well above 1.0),
+What to watch in TensorBoard: `eval/vs_heuristic_kd` (target: above 1.0), `eval/vs_random_kd`,
+`eval/score`,
 `game/decisive_rate`, `game/mean_length`, `rollout/ep_rew_mean`, `train/approx_kl`.
 
 ---
@@ -185,6 +215,8 @@ What to watch in TensorBoard: `eval/vs_random_kd` (should climb well above 1.0),
   training (`RPSCore.observe`). A checkpoint that does not match (format, observation version,
   observation size) is refused instead of silently misbehaving. The model plays deterministically
   (mean action), the same way it was evaluated.
+* **Three ways to play:** Random, Bot (the heuristic) and AI, all on the same board, so you can
+  compare them side by side.
 * **Every visitor gets their own session.** Each WebSocket connection runs its own game.
   Start / Stop / Reset only affect that browser tab. Commands go over the same WebSocket.
 * **Server protection.** At most `RPS_MAX_SESSIONS` (default 30) concurrent sessions. Commands

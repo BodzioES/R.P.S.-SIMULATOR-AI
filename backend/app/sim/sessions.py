@@ -1,6 +1,6 @@
 """Sesje symulacji: kazde polaczenie WebSocket ma wlasna, niezalezna gre.
 
-Komendy klienta (JSON):  {"cmd": "start", "mode": "random"|"trained", "model": "<nazwa>"?}
+Komendy klienta (JSON):  {"cmd": "start", "mode": "random"|"heuristic"|"trained", "model": "<nazwa>"?}
                          {"cmd": "stop"}   {"cmd": "reset"}
 Serwer wysyla:           {"type": "hello", ...}  {"type": "state", ...}  {"type": "error", ...}
 """
@@ -14,6 +14,7 @@ from pathlib import Path
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+from ..ai.bots import HeuristicPolicy
 from ..ai.policies import CheckpointError, RandomPolicy, TrainedPolicy, list_runs
 from ..config import EnvConfig
 from ..env.core import RPSBatch
@@ -82,7 +83,8 @@ class Session:
 
     def state(self):
         cfg = self.core.cfg
-        label = {"random": "Random", "trained": f"AI ({self.model_name})"}.get(self.mode, "-")
+        label = {"random": "Random", "heuristic": "Bot (heuristic)",
+                 "trained": f"AI ({self.model_name})"}.get(self.mode, "-")
         return {
             "type": "state",
             **self.core.snapshot(),
@@ -179,8 +181,8 @@ class Session:
             await self.send(self.state())
 
     async def _start(self, mode, model):
-        if mode not in ("random", "trained"):
-            return await self.send_error("mode musi byc 'random' albo 'trained'.")
+        if mode not in ("random", "heuristic", "trained"):
+            return await self.send_error("mode musi byc 'random', 'heuristic' albo 'trained'.")
         if model is not None and (not isinstance(model, str) or len(model) > 64):
             return await self.send_error("Niepoprawna nazwa modelu.")
         model = model or registry.default_name()
@@ -194,10 +196,10 @@ class Session:
                 return await self.send_error(str(e))
             env_cfg = policy.env_cfg  # dokladnie warunki z treningu
         else:
-            policy = RandomPolicy()
             info = registry.run_info(model) if model else None
-            # losowi graja na tej samej planszy co model, zeby dalo sie ich porownac
+            # boty graja na tej samej planszy co model, zeby dalo sie je porownac
             env_cfg = EnvConfig.from_dict(info["env"]) if info else EnvConfig()
+            policy = RandomPolicy() if mode == "random" else HeuristicPolicy(env_cfg)
 
         if (mode, model) != (self.mode, self.model_name) or env_cfg != self.core.cfg or self._game_over():
             self.core = RPSBatch(env_cfg)  # nowa gra przy zmianie trybu / modelu
