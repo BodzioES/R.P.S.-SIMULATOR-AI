@@ -1,190 +1,341 @@
-from collections import defaultdict
+"""Trening PPO w calosci na GPU (wspolna siec dla wszystkich agentow).
+
+Petla jednej iteracji:
+  1. rollout: n_steps krokow w n_games grach naraz. Kazdy agent to jedna probka,
+     wiec iteracja daje n_steps * n_games * N probek. Symulacja, siec i bufory sa na GPU,
+     nic nie wraca na CPU (poza statystykami raz na iteracje).
+  2. GAE: przewagi (o ile akcja byla lepsza od oczekiwan krytyka), liczone wstecz po czasie.
+  3. aktualizacja: n_epochs przejsc po probkach w n_minibatches porcjach,
+     PPO-clip (polityka nie zmienia sie zbyt mocno naraz) + strata krytyka + entropia.
+
+Jednostki:  krok gry = jedna klatka jednej gry;  probka = jeden agent w jednym kroku gry.
+
+Koniec czasu (episode_length) jest traktowany jak zwykly koniec epizodu: agent widzi w obserwacji
+ile czasu zostalo, wiec limit czasu jest czescia gry, a nie sztucznym ucieciem.
+"""
 import json
+import math
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
-import numpy as np
-from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import BaseCallback, EvalCallback
-from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+import torch
 
-from ..env.entities import Type
-from ..env.gymnasium_wrapper import RPSGymEnv
-
-
-class WinTracker(BaseCallback):
-    def __init__(self, verbose=0):
-        super().__init__(verbose)
-        self.wins = defaultdict(int)
-        self.draws = 0
-        self.total_episodes = 0
-
-    def _on_step(self) -> bool:
-        for i, done in enumerate(self.locals.get("dones", [])):
-            if done:
-                info = self.locals["infos"][i]
-                winner = info.get("winning_type")
-                if winner is not None:
-                    if isinstance(winner, Type):
-                        self.wins[winner.name] += 1
-                    else:
-                        self.wins[str(winner)] += 1
-                else:
-                    self.draws += 1
-                self.total_episodes += 1
-
-                for t in ("ROCK", "PAPER", "SCISSORS"):
-                    count = self.wins.get(t, 0)
-                    rate = count / self.total_episodes if self.total_episodes else 0.0
-                    self.logger.record(f"wins/{t}", count)
-                    self.logger.record(f"win_rate/{t}", rate)
-                self.logger.record("wins/draw", self.draws)
-                self.logger.record("wins/draw_rate",
-                                   self.draws / self.total_episodes if self.total_episodes else 0.0)
-                self.logger.record("wins/total_episodes", self.total_episodes)
-        return True
+from ..config import CHECKPOINT_FORMAT, OBS_VERSION, EnvConfig, RewardConfig
+from ..env.core import RPSBatch
+from .evaluate import evaluate_self_play, evaluate_vs_random
+from .model import ActorCritic
 
 
-def make_env(**kwargs):
-    def _init():
-        return RPSGymEnv(**kwargs)
-    return _init
+@dataclass
+class TrainConfig:
+    total_steps: int = 64_000_000      # kroki gry lacznie (64 mln * 30 agentow ~ 1.9 mld probek)
+    n_games: int = 2048                # gry liczone naraz na GPU
+    n_steps: int = 32                  # dlugosc rolloutu -> 32 * 2048 * 30 = 1 966 080 probek / iteracje
+    n_minibatches: int = 8             # ~245k probek w minibatchu
+    n_epochs: int = 5
+    learning_rate: float = 3e-4
+    lr_final_frac: float = 0.1         # lr maleje liniowo do 10% wartosci poczatkowej
+    ent_coef: float = 0.001
+    clip_range: float = 0.2
+    gae_lambda: float = 0.95
+    target_kl: float = 0.03            # przerwij epoki, gdy polityka zmienia sie za mocno
+    vf_coef: float = 0.5
+    max_grad_norm: float = 0.5
+    log_std_init: float = -0.5         # poczatkowy szum akcji: std ~0.6
+    hidden: list = field(default_factory=lambda: [256, 256])
+    eval_every_steps: int = 2_000_000  # kroki gry miedzy ewaluacjami
+    eval_games_per_type: int = 64
+    log_every_iters: int = 5
+    amp: bool = True                   # bf16 na rdzeniach tensorowych (tylko GPU), ~1.7x szybciej
+    device: str = "auto"
+    seed: int = 42
+
+    @property
+    def steps_per_iter(self):
+        return self.n_steps * self.n_games
 
 
-def train(
-    total_episodes=1000,
-    eval_every=10,
-    board_size=64,
-    agents_per_type=20,
-    episode_length=300,
-    speed=1.0,
-    vision_mode="radius",
-    vision_radius=7.0,
-    vision_k=10,
-    obs_window=9,
-    log_dir="runs",
-    checkpoint_dir="checkpoints",
-    seed=42,
-    resume=False,
-):
-    env_kwargs = dict(
-        board_size=board_size,
-        agents_per_type=agents_per_type,
-        episode_length=episode_length,
-        speed=speed,
-        vision_mode=vision_mode,
-        vision_radius=vision_radius,
-        vision_k=vision_k,
-        obs_window=obs_window,
-        seed=seed,
-    )
+def agent_life_ended(game_done, converted):
+    """(G, N): gdzie konczy sie 'zycie' agenta z punktu widzenia uczenia.
 
-    log_path = Path(log_dir)
-    ckpt_path = Path(checkpoint_dir)
-    log_path.mkdir(parents=True, exist_ok=True)
-    ckpt_path.mkdir(parents=True, exist_ok=True)
+    Koniec gry konczy zycie wszystkich. Bycie przejetym konczy zycie tego agenta: dalej gra
+    juz w innej druzynie, a jego przyszle zdobycze nie moga zrownowazyc kary -1 za przejecie.
+    Inaczej siec uczy sie, ze dac sie zjesc jest prawie darmowe (bo zaraz dolacza do
+    silniejszych) i nie uczy sie uciekac przed drapieznikiem.
+    """
+    return game_done[:, None] | converted
 
-    total_timesteps = total_episodes * episode_length
-    eval_freq = eval_every * episode_length
 
-    env = DummyVecEnv([make_env(**env_kwargs)])
-    env = VecNormalize(env, norm_obs=True, norm_reward=True, clip_obs=10.0, clip_reward=10.0)
+def compute_gae(rew, val, done, next_val, gamma, lam):
+    """Generalized Advantage Estimation. Tensory (T, E); done[t] = 1, gdy krok t konczy zycie."""
+    adv = torch.zeros_like(rew)
+    last = torch.zeros_like(next_val)
+    for t in reversed(range(rew.shape[0])):
+        not_done = 1.0 - done[t]
+        v_next = next_val if t == rew.shape[0] - 1 else val[t + 1]
+        delta = rew[t] + gamma * v_next * not_done - val[t]
+        last = delta + gamma * lam * not_done * last
+        adv[t] = last
+    return adv
 
-    eval_env = DummyVecEnv([make_env(**env_kwargs)])
-    eval_env = VecNormalize(eval_env, norm_obs=True, norm_reward=False, clip_obs=10.0)
 
-    vecnorm_path = ckpt_path / "vecnorm_stats.pkl"
-    model_path = ckpt_path / "model.zip"
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    if resume and model_path.exists() and vecnorm_path.exists():
-        print(f"Resuming from {model_path}")
-        env = VecNormalize.load(str(vecnorm_path), env)
-        env.norm_reward = True
-        env.clip_reward = 10.0
-        model = PPO.load(str(model_path), env=env, device="cpu")
-        eval_env = VecNormalize.load(str(vecnorm_path), eval_env)
-        eval_env.training = False
-        eval_env.norm_reward = False
+
+class RunWriter:
+    """Trzyma config.json aktualny przez caly trening (przerwany run tez da sie odpalic)."""
+
+    def __init__(self, run_dir: Path, data: dict):
+        self.path = run_dir / "config.json"
+        self.data = data
+        self.save()
+
+    def update_results(self, **kwargs):
+        self.data.setdefault("results", {}).update(kwargs)
+        self.save()
+
+    def save(self):
+        self.path.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _tensorboard(log_dir, run_name):
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+    except ImportError:  # tensorboard jest opcjonalny (np. w CI)
+        return None
+    return SummaryWriter(str(Path(log_dir) / run_name))
+
+
+def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardConfig = RewardConfig(),
+          tcfg: TrainConfig = TrainConfig(), checkpoints_dir="checkpoints", log_dir="runs",
+          resume: bool = False):
+    run_dir = Path(checkpoints_dir) / run_name
+    if resume:
+        data = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+        env_cfg = EnvConfig.from_dict(data["env"])         # przy wznowieniu zawsze warunki z checkpointu
+        reward_cfg = RewardConfig.from_dict(data["reward"])
+        tcfg.hidden = data["training"]["hidden"]
+    elif run_dir.exists() and any(run_dir.iterdir()):
+        raise FileExistsError(f"{run_dir} juz istnieje. Podaj inna nazwe (--name) albo --resume.")
+    if env_cfg.episode_length <= 0:
+        raise ValueError("Do treningu potrzebny jest skonczony episode_length.")
+
+    device = torch.device("cuda" if tcfg.device == "auto" and torch.cuda.is_available()
+                          else ("cpu" if tcfg.device == "auto" else tcfg.device))
+    torch.manual_seed(tcfg.seed)
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+
+    G, N, T, D = tcfg.n_games, env_cfg.num_agents, tcfg.n_steps, env_cfg.obs_dim
+    E = G * N                                   # liczba agentow liczonych naraz
+    batch = T * E
+    mb_size = batch // tcfg.n_minibatches
+    n_iters = max(1, math.ceil(tcfg.total_steps / tcfg.steps_per_iter))
+    gamma, lam = reward_cfg.gamma, tcfg.gae_lambda
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    model = ActorCritic(D, tcfg.hidden, tcfg.log_std_init).to(device)
+    optim = torch.optim.Adam(model.parameters(), lr=tcfg.learning_rate, eps=1e-5,
+                             fused=device.type == "cuda")
+    use_amp = tcfg.amp and device.type == "cuda"
+    autocast = lambda: torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp)  # noqa: E731
+    game_steps = 0
+    if resume:
+        state = torch.load(run_dir / "train_state.pt", map_location=device, weights_only=True)
+        model.load_state_dict(state["model"])
+        optim.load_state_dict(state["optim"])
+        game_steps = state["game_steps"]
+        data.setdefault("training_sessions", []).append(
+            {"started": _now(), "extra_steps": tcfg.total_steps, "from_game_steps": game_steps})
+        writer = RunWriter(run_dir, data)
     else:
-        if resume:
-            print(f"No checkpoint found at {model_path}, starting fresh.")
-        model = PPO(
-            "MlpPolicy",
-            env,
-            device="cpu",
-            learning_rate=1e-4,
-            n_steps=4096,
-            batch_size=256,
-            n_epochs=4,
-            gamma=0.99,
-            gae_lambda=0.95,
-            clip_range=0.2,
-            target_kl=0.2,
-            ent_coef=0.01,
-            verbose=1,
-            tensorboard_log=str(log_path),
-            policy_kwargs=dict(
-                net_arch=dict(pi=[256, 256, 256], vf=[256, 256, 256])
-            ),
-        )
+        writer = RunWriter(run_dir, {
+            "format": CHECKPOINT_FORMAT,
+            "obs_version": OBS_VERSION,
+            "name": run_name,
+            "created": _now(),
+            "env": env_cfg.to_dict(),
+            "reward": reward_cfg.to_dict(),
+            "obs_dim": D,
+            "training": {**asdict(tcfg), "device": str(device), "gamma": gamma},
+            "results": {},
+        })
+    best_kd = writer.data.get("results", {}).get("best_kd", -1.0)
+    tb = _tensorboard(log_dir, run_name)
 
-    eval_callback = EvalCallback(
-        eval_env,
-        best_model_save_path=str(ckpt_path / "best"),
-        log_path=str(log_path),
-        eval_freq=eval_freq,
-        n_eval_episodes=10,
-        deterministic=True,
-        verbose=1,
-    )
+    env = RPSBatch(env_cfg, reward_cfg, n_games=G, device=device, seed=tcfg.seed, auto_reset=True)
 
-    win_tracker = WinTracker()
+    # bufory rolloutu (na GPU)
+    buf_obs = torch.zeros(T, E, D, device=device)
+    buf_act = torch.zeros(T, E, 2, device=device)
+    buf_logp = torch.zeros(T, E, device=device)
+    buf_val = torch.zeros(T, E, device=device)
+    buf_rew = torch.zeros(T, E, device=device)
+    buf_done = torch.zeros(T, E, device=device)
 
-    model.learn(
-        total_timesteps=total_timesteps,
-        callback=[eval_callback, win_tracker],
-        reset_num_timesteps=not resume,
-    )
+    # statystyki zbierane na GPU (odczyt raz na log, bez spowalniania petli)
+    ep_ret = torch.zeros(E, device=device)
+    stats = torch.zeros(6, device=device)  # suma zwrotow, agentow, gier, rozstrzygnietych, dlugosci, przejec
 
-    model.save(str(ckpt_path / "final"))
-    # alias dla kompatybilnosci z /api/sim/start (szuka model.zip) i view_trained.py
-    final_path = ckpt_path / "final.zip"
-    if final_path.exists():
-        import shutil
-        shutil.copy(str(final_path), str(ckpt_path / "model.zip"))
-    best_model = ckpt_path / "best" / "best_model.zip"
-    if best_model.exists():
-        import shutil
-        shutil.copy(str(best_model), str(ckpt_path / "best" / "model.zip"))
-    env.save(str(ckpt_path / "vecnorm_stats.pkl"))
-    # zapisz training_config dla inference
-    training_config = {
-        "board_size": board_size,
-        "agents_per_type": agents_per_type,
-        "episode_length": episode_length,
-        "speed": speed,
-        "vision_mode": vision_mode,
-        "vision_radius": vision_radius,
-        "vision_k": vision_k,
-        "obs_window": obs_window,
-    }
-    with open(ckpt_path / "training_config.json", "w", encoding="utf-8") as f:
-        json.dump(training_config, f, indent=2)
-    # zapisz nazwe treningu (najnowszy katalog w runs/)
-    run_name = "PPO"
-    runs_dir = log_path
-    if runs_dir.exists():
-        ppo_dirs = sorted(runs_dir.glob("PPO_*"), key=lambda p: p.stat().st_mtime)
-        if ppo_dirs:
-            run_name = ppo_dirs[-1].name
-    (ckpt_path / "best" / "name.txt").write_text(run_name, encoding="utf-8")
-    print(f"\nTraining finished.")
-    print(f"Checkpoints: {ckpt_path.resolve()}")
-    print(f"TensorBoard: tensorboard --logdir {log_path.resolve()}")
-    if win_tracker.total_episodes > 0:
-        print(f"\nWin stats ({win_tracker.total_episodes} episodes):")
-        for t in ("ROCK", "PAPER", "SCISSORS"):
-            count = win_tracker.wins.get(t, 0)
-            rate = count / win_tracker.total_episodes * 100
-            print(f"  {t}: {count} ({rate:.1f}%)")
-        print(f"  Draws: {win_tracker.draws} ({win_tracker.draws / win_tracker.total_episodes * 100:.1f}%)")
+    print(f"Run: {run_dir.resolve()}")
+    print(f"Urzadzenie: {device}" + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
+    print(f"Plansza {env_cfg.board_size:g}x{env_cfg.board_size:g}, {N} agentow/gre, {G} gier naraz "
+          f"= {E:,} agentow liczonych rownolegle")
+    print(f"Trening: {n_iters:,} iteracji x {batch:,} probek = {n_iters * tcfg.steps_per_iter:,} krokow gry "
+          f"({n_iters * batch:,} probek)\n")
+
+    def evaluate():
+        nonlocal best_kd
+        model.eval()
+        act = lambda obs: model.act(obs, deterministic=True)
+        vs = evaluate_vs_random(act, env_cfg, reward_cfg, tcfg.eval_games_per_type, device)
+        vs_sto = evaluate_vs_random(lambda o: model.act(o, deterministic=False), env_cfg, reward_cfg,
+                                    tcfg.eval_games_per_type, device)
+        sp = evaluate_self_play(act, env_cfg, reward_cfg, 2 * tcfg.eval_games_per_type, device)
+        model.train()
+        model.save(run_dir / "model.pt")
+        torch.save({"model": model.state_dict(), "optim": optim.state_dict(), "game_steps": game_steps},
+                   run_dir / "train_state.pt")
+        # demo gra deterministycznie (srednia akcja), wiec po tym wybieramy najlepszy model
+        improved = vs["kd"] > best_kd
+        if improved:
+            best_kd = vs["kd"]
+            model.save(run_dir / "best_model.pt")
+            writer.update_results(best_kd=vs["kd"], best_at_game_steps=game_steps,
+                                  best_vs_random=vs, best_self_play=sp)
+        writer.update_results(last_eval={"game_steps": game_steps, "vs_random": vs,
+                                         "vs_random_kd_stochastic": vs_sto["kd"], "self_play": sp},
+                              game_steps=game_steps, updated=_now())
+        if tb:
+            for k, v in vs.items():
+                tb.add_scalar(f"eval/vs_random_{k}", v, game_steps)
+            tb.add_scalar("eval/vs_random_kd_stochastic", vs_sto["kd"], game_steps)
+            for k, v in sp.items():
+                tb.add_scalar(f"eval/self_play_{k}", v, game_steps)
+        print(f"[eval] {game_steps:>13,} krokow gry | K/D vs losowi {vs['kd']:.2f} (stoch. {vs_sto['kd']:.2f}, "
+              f"losowy ~1.0) | self-play: rozstrzygniete {sp['decisive_rate']:.2f}, dlugosc "
+              f"{sp['mean_length']:.0f}{'  <- nowy najlepszy' if improved else ''}", flush=True)
+
+    t0, t_log, steps_log = time.time(), time.time(), game_steps
+    next_eval = game_steps + tcfg.eval_every_steps
+    lr0, lr_min = tcfg.learning_rate, tcfg.learning_rate * tcfg.lr_final_frac
+
+    for it in range(n_iters):
+        lr = lr_min + (lr0 - lr_min) * (1 - it / n_iters)
+        for group in optim.param_groups:
+            group["lr"] = lr
+
+        # ---- 1. rollout ----
+        with torch.no_grad():
+            for t in range(T):
+                obs = env.observe().reshape(E, D)
+                buf_obs[t] = obs
+                with autocast():
+                    dist = model.dist(obs)
+                    buf_val[t] = model.value(obs)
+                action = dist.sample()
+                buf_act[t] = action
+                buf_logp[t] = dist.log_prob(action).sum(-1)
+
+                rew, term, trunc, info = env.step(action.view(G, N, 2))
+                done = term | trunc
+                done_e = done.repeat_interleave(N)
+                buf_rew[t] = rew.reshape(E)
+                buf_done[t] = agent_life_ended(done, info["converted"]).reshape(E).float()
+
+                ep_ret += buf_rew[t]
+                stats += torch.stack([
+                    (ep_ret * done_e).sum(), done_e.sum().float(), done.sum().float(), term.sum().float(),
+                    (info["length"] * done).sum().float(), (info["episode_conversions"] * done).sum().float(),
+                ])
+                ep_ret *= ~done_e
+
+            # ---- 2. GAE ----
+            with autocast():
+                next_val = model.value(env.observe().reshape(E, D))
+            adv = compute_gae(buf_rew, buf_val, buf_done, next_val, gamma, lam)
+            ret = adv + buf_val
+
+        # ---- 3. aktualizacja PPO ----
+        b_obs, b_act, b_logp = buf_obs.reshape(batch, D), buf_act.reshape(batch, 2), buf_logp.reshape(batch)
+        b_adv, b_ret = adv.reshape(batch), ret.reshape(batch)
+        kl_sum = torch.zeros((), device=device)
+        losses = torch.zeros(4, device=device)  # pg, value, entropia, clipfrac
+        n_mb = 0
+        for epoch in range(tcfg.n_epochs):
+            perm = torch.randperm(batch, device=device)
+            kl_epoch = torch.zeros((), device=device)
+            for start in range(0, mb_size * tcfg.n_minibatches, mb_size):
+                idx = perm[start:start + mb_size]
+                with autocast():
+                    dist = model.dist(b_obs[idx])
+                    value = model.value(b_obs[idx])
+                logp = dist.log_prob(b_act[idx]).sum(-1)
+                log_ratio = logp - b_logp[idx]
+                ratio = log_ratio.exp()
+                a = b_adv[idx]
+                a = (a - a.mean()) / (a.std() + 1e-8)
+                pg_loss = torch.max(-a * ratio, -a * ratio.clamp(1 - tcfg.clip_range, 1 + tcfg.clip_range)).mean()
+                v_loss = 0.5 * (value - b_ret[idx]).pow(2).mean()
+                entropy = dist.entropy().sum(-1).mean()
+                loss = pg_loss + tcfg.vf_coef * v_loss - tcfg.ent_coef * entropy
+
+                optim.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), tcfg.max_grad_norm)
+                optim.step()
+
+                with torch.no_grad():
+                    kl = ((ratio - 1) - log_ratio).mean()
+                    kl_epoch += kl
+                    kl_sum += kl
+                    losses += torch.stack([pg_loss, v_loss, entropy,
+                                           ((ratio - 1).abs() > tcfg.clip_range).float().mean()])
+                n_mb += 1
+            if tcfg.target_kl and float(kl_epoch) / tcfg.n_minibatches > tcfg.target_kl:
+                break  # jedna synchronizacja na epoke
+        game_steps += tcfg.steps_per_iter
+
+        # ---- logi ----
+        if (it + 1) % tcfg.log_every_iters == 0 or it == n_iters - 1:
+            s = stats.tolist()
+            l = (losses / n_mb).tolist()
+            now = time.time()
+            sps = (game_steps - steps_log) / (now - t_log)
+            t_log, steps_log = now, game_steps
+            games = max(s[2], 1)
+            row = {
+                "rollout/ep_rew_mean": s[0] / max(s[1], 1),
+                "game/decisive_rate": s[3] / games,
+                "game/mean_length": s[4] / games,
+                "game/conversions": s[5] / games,
+                "train/policy_loss": l[0], "train/value_loss": l[1], "train/entropy": l[2],
+                "train/clip_fraction": l[3], "train/approx_kl": float(kl_sum) / n_mb,
+                "train/learning_rate": lr, "train/action_std": float(model.log_std.detach().exp().mean()),
+                "time/samples_per_sec": sps * N,
+            }
+            if tb:
+                for k, v in row.items():
+                    tb.add_scalar(k, v, game_steps)
+            print(f"it {it + 1:>5}/{n_iters} | {game_steps:>13,} krokow gry | {sps * N / 1e6:5.1f} mln probek/s | "
+                  f"nagroda/agent {row['rollout/ep_rew_mean']:7.2f} | rozstrzygniete {row['game/decisive_rate']:.2f} "
+                  f"| dlugosc {row['game/mean_length']:5.0f} | kl {row['train/approx_kl']:.4f} "
+                  f"| std {row['train/action_std']:.2f}", flush=True)
+            stats.zero_()
+
+        if game_steps >= next_eval:
+            next_eval += tcfg.eval_every_steps
+            evaluate()
+
+    evaluate()  # koncowa ewaluacja + zapis model.pt / train_state.pt
+    writer.update_results(finished=_now())
+    if tb:
+        tb.close()
+    mins = (time.time() - t0) / 60
+    print(f"\nGotowe w {mins:.1f} min. Checkpoint: {run_dir.resolve()}")
+    print(f"Najlepsze K/D vs losowi: {best_kd:.2f} (best_model.pt, uzywany przez demo)")
+    print(f"TensorBoard: tensorboard --logdir {Path(log_dir).resolve()}")
     return model

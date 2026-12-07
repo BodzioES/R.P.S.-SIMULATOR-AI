@@ -1,111 +1,112 @@
-import json
-import random
+"""Polityki sterujace agentami i ladowanie checkpointow.
 
-from ..env.entities import Type
-from ..env.rps_env import RPSEnv
+Checkpoint to katalog checkpoints/<run>/ z plikami:
+    config.json     - EnvConfig + RewardConfig + parametry treningu + wyniki ewaluacji
+    best_model.pt   - najlepszy model wg K/D vs losowi (uzywany w demo)
+    model.pt        - ostatni zapisany model
+    train_state.pt  - model + optymalizator (do --resume)
+Model jest ladowany TYLKO razem z jego config.json; kazda niezgodnosc konczy sie bledem,
+zamiast po cichu dzialac w innych warunkach niz na treningu.
+"""
+import json
+import threading
+from pathlib import Path
+
+import torch
+
+from ..config import CHECKPOINT_FORMAT, OBS_VERSION, EnvConfig, RewardConfig
+from .model import ActorCritic
+
+
+class CheckpointError(Exception):
+    pass
 
 
 class RandomPolicy:
     def __init__(self, seed=None):
-        self.rng = random.Random(seed)
+        self.seed = seed
+        self._gens = {}
 
-    def actions(self, env):
-        actions = {}
-        for a in env.agents:
-            dx = self.rng.uniform(-1.0, 1.0)
-            dy = self.rng.uniform(-1.0, 1.0)
-            mag = (dx * dx + dy * dy) ** 0.5
-            if mag > 1.0:
-                dx /= mag
-                dy /= mag
-            actions[a.id] = (dx, dy)
-        return actions
+    def act(self, obs):
+        dev = obs.device
+        if dev not in self._gens:
+            gen = torch.Generator(device=dev)
+            gen.manual_seed(self.seed) if self.seed is not None else gen.seed()
+            self._gens[dev] = gen
+        return torch.rand(obs.shape[:-1] + (2,), generator=self._gens[dev], device=dev) * 2 - 1
 
 
-def _read_training_config(model_dir):
-    config_path = model_dir / "training_config.json"
-    if config_path.exists():
-        with open(config_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {}
+def read_run_config(run_dir) -> dict:
+    run_dir = Path(run_dir)
+    path = run_dir / "config.json"
+    if not path.exists():
+        raise CheckpointError(f"Brak {path}")
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    if cfg.get("format") != CHECKPOINT_FORMAT:
+        raise CheckpointError(f"{run_dir.name}: format {cfg.get('format')} != {CHECKPOINT_FORMAT}")
+    if cfg.get("obs_version") != OBS_VERSION:
+        raise CheckpointError(f"{run_dir.name}: obs_version {cfg.get('obs_version')} != {OBS_VERSION}")
+    env_cfg = EnvConfig.from_dict(cfg["env"])
+    if cfg.get("obs_dim") != env_cfg.obs_dim:
+        raise CheckpointError(f"{run_dir.name}: obs_dim {cfg.get('obs_dim')} != {env_cfg.obs_dim}")
+    return cfg
 
 
-class LearnedPolicy:
-    def __init__(self, model_path, board_size=None, agents_per_type=None, vecnorm_path=None):
-        from pathlib import Path
-        from stable_baselines3 import PPO
-        from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+def model_file(run_dir) -> Path | None:
+    run_dir = Path(run_dir)
+    for name in ("best_model.pt", "model.pt"):
+        if (run_dir / name).exists():
+            return run_dir / name
+    return None
 
-        from ..env.gymnasium_wrapper import RPSGymEnv
 
-        model_path = Path(model_path)
-        if not model_path.exists():
-            alt = model_path.parent / "best_model.zip"
-            if alt.exists():
-                model_path = alt
+def list_runs(checkpoints_dir) -> list[dict]:
+    """Poprawne checkpointy, najnowsze najpierw."""
+    checkpoints_dir = Path(checkpoints_dir)
+    if not checkpoints_dir.exists():
+        return []
+    runs = []
+    for d in checkpoints_dir.iterdir():
+        if not d.is_dir() or model_file(d) is None:
+            continue
+        try:
+            cfg = read_run_config(d)
+        except (CheckpointError, ValueError, KeyError, json.JSONDecodeError):
+            continue
+        runs.append({
+            "name": d.name,
+            "file": model_file(d).name,
+            "env": cfg["env"],
+            "results": cfg.get("results", {}),
+            "mtime": (d / "config.json").stat().st_mtime,
+        })
+    runs.sort(key=lambda r: r["mtime"], reverse=True)
+    return runs
 
-        # czytaj training_config z katalogu modelu
-        cfg = _read_training_config(model_path.parent)
-        vision_mode = cfg.get("vision_mode", "grid")
-        vision_radius = cfg.get("vision_radius", 4.0)
-        vision_k = cfg.get("vision_k", 10)
-        obs_window = cfg.get("obs_window", 9)
-        vision_k_messaging = cfg.get("vision_k_messaging", 10)
 
-        self.board_size = board_size
-        self.agents_per_type = agents_per_type
-        self.vecnorm_path = Path(vecnorm_path) if vecnorm_path else (model_path.parent / "vecnorm_stats.pkl")
-        self.has_messaging = "vision_k_messaging" in cfg
+class TrainedPolicy:
+    def __init__(self, run_dir, device="cpu"):
+        run_dir = Path(run_dir)
+        cfg = read_run_config(run_dir)
+        path = model_file(run_dir)
+        if path is None:
+            raise CheckpointError(f"{run_dir.name}: brak best_model.pt / model.pt")
 
-        if self.vecnorm_path.exists() and board_size is not None and agents_per_type is not None:
-            def make_env():
-                return RPSGymEnv(
-                    board_size=board_size, agents_per_type=agents_per_type,
-                    vision_mode=vision_mode, vision_radius=vision_radius,
-                    vision_k=vision_k, obs_window=obs_window,
-                    vision_k_messaging=vision_k_messaging,
-                )
-            dummy = DummyVecEnv([make_env])
-            self.vec_env = VecNormalize.load(str(self.vecnorm_path), dummy)
-            self.vec_env.training = False
-            self.vec_env.norm_reward = False
-        else:
-            self.vec_env = None
+        self.name = run_dir.name
+        self.file = path.name
+        self.env_cfg = EnvConfig.from_dict(cfg["env"])
+        self.reward_cfg = RewardConfig.from_dict(cfg["reward"])
+        self.results = cfg.get("results", {})
+        try:
+            self.model = ActorCritic.load(path, device)
+        except (RuntimeError, KeyError) as e:
+            raise CheckpointError(f"{self.name}: nie da sie wczytac {path.name}: {e}") from e
+        if self.model.obs_dim != self.env_cfg.obs_dim:
+            raise CheckpointError(f"{self.name}: model oczekuje {self.model.obs_dim} liczb obserwacji, "
+                                  f"srodowisko daje {self.env_cfg.obs_dim}")
+        self._lock = threading.Lock()  # jeden model wspoldzielony przez wiele sesji
 
-        self.model = PPO.load(str(model_path))
-
-    def _build_flat_obs(self, env):
-        import numpy as np
-
-        obs_dict = env.observations()
-        parts = []
-        for i in range(len(env.agents)):
-            window, own, wall, pop, msgs = obs_dict[i]
-            parts.append(np.array(window, dtype=np.float32).reshape(-1))
-            parts.append(np.array(own, dtype=np.float32))
-            parts.append(np.array(wall, dtype=np.float32))
-            parts.append(np.array(pop, dtype=np.float32))
-            if msgs is not None and self.has_messaging:
-                parts.append(np.array(msgs, dtype=np.float32))
-        return np.concatenate(parts).astype(np.float32)
-
-    def actions(self, env):
-        import numpy as np
-
-        flat = self._build_flat_obs(env)
-        if self.vec_env is not None:
-            obs = self.vec_env.normalize_obs(flat.reshape(1, -1))
-        else:
-            obs = flat.reshape(1, -1)
-
-        action, _ = self.model.predict(obs, deterministic=True)
-        raw = np.array(action, dtype=np.float32).reshape(-1, 2)
-        actions = {}
-        for idx, a in enumerate(env.agents):
-            dx, dy = float(raw[idx, 0]), float(raw[idx, 1])
-            mag = (dx * dx + dy * dy) ** 0.5
-            if mag > 1.0:
-                dx /= mag
-                dy /= mag
-            actions[a.id] = (dx, dy)
-        return actions
+    def act(self, obs):
+        """Deterministycznie (srednia akcja) - tak samo jak w ewaluacji podczas treningu."""
+        with self._lock:
+            return self.model.act(obs, deterministic=True)

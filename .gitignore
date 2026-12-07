@@ -1,10 +1,13 @@
 .idea/
 .venv/
 __pycache__/
+.pytest_cache/
 node_modules/
 frontend/dist/
-checkpoints/*
-!checkpoints/model.zip
-!checkpoints/best/
-!checkpoints/vecnorm_stats.pkl
+# logi TensorBoard (duze, lokalne)
+backend/runs/
 runs/
+# checkpointy SA commitowane (backend/checkpoints/<run>/ z config.json + *.pt),
+# bo deploy na VPS robi git pull i serwer laduje z nich model
+# stan optymalizatora do --resume: potrzebny tylko lokalnie, serwer go nie uzywa
+backend/checkpoints/*/train_state.pt

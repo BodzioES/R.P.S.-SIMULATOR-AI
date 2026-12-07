@@ -6,85 +6,202 @@
 
 ---
 
-## 1. Stack & Versions
+## 1. Stack
 
 | Layer | Technology | Version |
-|---------|-------------|--------|
-| Backend | Python | 3.12 (slim) |
-| API | FastAPI + Uvicorn | `fastapi`, `uvicorn[standard]` |
-| RL | stable-baselines3 (PPO) | `>=2.3` |
-| ML | PyTorch | `torch` |
-| Env | Gymnasium | `gymnasium` |
-| Logs | TensorBoard | `tensorboard` |
-| Tests | pytest | `pytest` |
-| Frontend | React + Vite | `react 18.3.1`, `vite 5.4.11` |
-| Charts | Recharts | `2.13.3` |
-| Prod frontend | Nginx | `nginx:alpine` |
-| Frontend build | Node | `node:20-alpine` |
-| Deploy | Docker Compose + GitHub Actions + Nginx + Certbot |  |
+|---|---|---|
+| Simulation | PyTorch tensors: thousands of games at once on the GPU, CUDA Graphs | 2.11 |
+| RL | Own PPO implementation, fully on the GPU (bf16 mixed precision) | |
+| API | FastAPI + Uvicorn (WebSocket sessions) | 0.141 / 0.52 |
+| Frontend | React + Vite + Recharts | 18 / 5 / 2 |
+| Deploy | Docker Compose + Nginx + GitHub Actions (tests → deploy) | |
 
 ---
 
-## 2. How the Simulation Works
+## 2. How the simulation works
 
-A grid-based world where three populations compete — **Rock, Paper, Scissors**.
+Three populations, **Rock, Paper and Scissors**, move freely on a square board. When agents touch,
+they form a *cluster*. If a cluster holds exactly two types, the winning type converts the losers
+(Rock → Scissors → Paper → Rock). A cluster with all three types is a stalemate. The total number
+of agents never changes. A game ends when one type owns everyone, or as a draw after `episode_length` steps.
 
-Each agent moves freely on the board. When two agents of different types meet on the same cell, the winner converts the loser to its own type — for example Rock converts Scissors, Scissors converts Paper, and Paper converts Rock.
-
-The total number of agents never changes. The simulation ends when one type takes over the entire population or the step limit is reached. The interface shows live population charts and the board updates in real time via WebSocket.
-
-The AI is trained with **PPO (Proximal Policy Optimization)**. Each agent learns its own movement policy — where to go based on what it sees around it. Rewards encourage converting opponents, pushing toward dominance, and winning quickly, with a penalty for draws.
-
-The project is educational: it demonstrates multi-agent interaction, reinforcement learning, and real-time visualization in a simple, visual game.
+The whole simulation is a set of tensors of shape `(games, agents, ...)` (`app/env/core.py`).
+Each step computes **one distance matrix per game**, and collisions, observations and rewards all
+reuse it. The same code runs **G = 2048 games at once on the GPU** during training and
+**one game on the CPU** in the demo, so the model always plays the exact simulation it learned in.
 
 ---
 
-## 3. Run Locally
+## 3. The AI
 
-### Requirements
-- Python 3.12
-- Node 20
-- (optional) Docker Desktop
+### One shared network, many agents (parameter sharing)
 
-### Quick start (dev)
+There is **one** neural network (PPO actor-critic: two MLPs 256×256, `app/ai/model.py`). It is called **separately for every
+agent** with that agent's own local observation, and it returns that agent's move `(dx, dy)`.
+Every agent gets **its own reward**, so the factions genuinely compete.
 
-**Backend:**
+Observations are **relative**. A neighbour is described as *ally / prey / predator*, never as
+rock/paper/scissors. The game is symmetric, so the same network is the right policy for every faction.
+It also learns 3× faster, because every faction's experience trains the same weights.
+
+Observation per agent (`obs_dim = 5·K + 17`, with K = 8 → 57 numbers, all in [-1, 1]):
+
+| Part | Size |
+|---|---|
+| K nearest neighbours in vision radius: dx, dy, ally, prey, predator | 5·K |
+| Distances to the 4 walls | 4 |
+| Population shares: own, prey, predator | 3 |
+| How many allies / prey / predators are in view | 3 |
+| Radar to the nearest prey and the nearest predator (dx, dy, exists) | 6 |
+| Episode time fraction | 1 |
+
+### Reward design
+
+| Signal | Value | Why |
+|---|---|---|
+| Converted an enemy | **+1** (shared within the attacking group) | the actual goal |
+| Got converted | **−1** | teaches escaping |
+| Potential-based shaping: `F = γ·Φ(s') − Φ(s)`, `Φ = −d(prey) + min(d(predator), vision)` (scaled by board size) | small | points toward prey and away from predators. It provably does not change the optimal policy (Ng et al., 1999), so it cannot be "farmed". |
+| Near a wall / in a corner | −0.01 / −0.06 | no hiding in corners |
+| Not moving (position stays near its ~20-step average) | −0.02 | no camping |
+| Draw (time ran out) | −1 | games should get decided |
+
+**Getting converted ends that agent's "life" for learning** (the GAE stops there). Otherwise the
+network learns that being eaten is almost free, because a converted agent immediately joins the
+stronger group and keeps scoring as its new team, so it never learns to run from predators. The
+first full run without this rule fell to K/D ≈ 0.67, worse than random.
+
+All values sit in roughly [−1, 1] per step, so no reward normalisation is needed.
+
+*Lessons from v1:* hand-tuned bonuses (+2250 per win, +50 per conversion, "be near enemies")
+dwarfed the real signal. Agents could farm points by circling enemies without fighting, and
+reward clipping silently cut the win bonus. v1 also trained one centralised network for all 15
+agents with one averaged reward, so nobody competed and the model only worked for one board size.
+
+There is **no per-team "win" bonus**. When a game ends, every agent belongs to the winning type, so
+the bonus would carry no information.
+
+### How a model is judged: K/D vs random
+
+In evaluation, one faction is played by the model and the other two move randomly. **K/D** =
+conversions made ÷ conversions suffered by model-controlled agents. A random agent scores ≈ 1.0.
+
+A faction's *final share* is **not** a good skill metric. In RPS a faction that wipes out its prey
+loses the only thing that kept its predator in check, and then usually loses the whole game
+(the "RPS paradox"). A hand-written "chase prey, flee predators closer than 3" heuristic reaches
+K/D ≈ 3.7 and still almost never wins. `best_model.pt` is therefore selected by K/D.
+
+---
+
+## 4. Run locally
+
+### Backend + frontend (dev)
 ```powershell
 py -3.12 -m venv .venv
 .venv\Scripts\activate
-pip install -r backend\requirements.txt
+pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128   # GPU (RTX 50xx needs cu128)
+pip install -r backend\requirements-train.txt
 cd backend
 python -m pytest tests -q
 uvicorn app.main:app --reload --port 8000
 ```
-
-**Frontend (new terminal):**
 ```powershell
 cd frontend
 npm ci
-npm run dev
-# open http://localhost:5173
+npm run dev        # http://localhost:5173
 ```
 
-**Docker (prod build):**
+### Docker (prod build)
 ```powershell
-docker compose up -d --build
-# frontend → http://localhost:81
-# backend  → http://localhost:8000/docs
+docker compose up -d --build      # http://localhost:81
 ```
-
-### How to use (graphical)
-
-1. Open the app in your browser.
-2. Use **Controls** to `Start` (random or trained model), `Stop`, and `Reset` the simulation.
-3. Watch the **Board** — colors represent Rock / Paper / Scissors.
-4. Track **PopulationChart** and counters for steps, winner, and populations — they update live.
-
-No config editing is needed for a first run. Screenshots can be added here if needed.
 
 ---
 
-## 4. Try it Online
+## 5. Training (GPU)
 
-No install needed — open **https://rps-simulator.kuncrog.com/** and use the controls as described above. The hosted version runs the same Docker build as local.
+```powershell
+cd backend
+python run_training.py --name rps-2.0                          # 64M game steps (~1.9B samples), ~20 min on an RTX 5090
+python run_training.py --name rps-2.0-quick --steps 2000000    # quick end-to-end check (~1 min)
+python run_training.py --name rps-2.0 --resume --steps 32000000   # continue training
+tensorboard --logdir runs                                      # live charts
+python evaluate.py --name rps-2.0                              # K/D vs random, self-play stats
+```
 
+**Units.** A *game step* moves every agent of one game once. Every agent is one training sample,
+so 64M game steps × 30 agents = 1.9B samples.
+
+### How the training runs on the GPU
+
+Nothing goes back to the CPU during training except a few numbers for the logs.
+
+1. **Batched simulation.** 2048 games × 30 agents = 61,440 agents are simulated as one tensor.
+   There are no Python loops over games or agents. Collision clusters are found by squaring the
+   adjacency matrix (5 matrix products) instead of a loop.
+2. **CUDA Graphs.** One simulation step is ~200 tiny GPU kernels. Launching them one by one from
+   Python cost ~6 ms on Windows, while the GPU needed only ~0.8 ms to compute them. The step is
+   therefore recorded once as a CUDA Graph and replayed with a single launch. This is ~10× faster
+   (~23M samples/s for the simulation alone).
+3. **Own PPO (`app/ai/train.py`).** Rollout buffers, GAE and minibatch updates all live on the GPU.
+   One iteration = 32 steps × 61,440 agents ≈ 2M samples, then 5 epochs × 8 minibatches.
+   stable-baselines3 was dropped because it moves every step through NumPy on the CPU.
+4. **bf16 autocast** on the tensor cores for the network (~1.7× faster updates). Log-probabilities
+   and the PPO ratio stay in fp32.
+
+Measured on an RTX 5090 Laptop: **~1.8M samples/s** end-to-end. The old CPU + SB3 setup did ~15k/s.
+
+* **Fixed conditions.** Board 16×16, 10 agents per type, speed 0.5, vision 6, 400 steps per game
+  (`EnvConfig` in `app/config.py`, overridable with CLI flags). `--resume` always continues with
+  the conditions stored in the checkpoint.
+* **Time limit.** The agent sees the remaining time in its observation, so the 400-step limit is
+  part of the game and is treated as a normal episode end.
+
+### Where models go and how the best one is chosen
+
+Every training run gets its own folder, `backend/checkpoints/<name>/`:
+
+| File | What |
+|---|---|
+| `config.json` | environment + reward config, hyperparameters, eval results (`best_kd`, `last_eval`, …); updated during training |
+| `best_model.pt` | the snapshot with the **highest K/D vs random** seen during this run; the demo plays this one |
+| `model.pt` | the latest snapshot |
+| `train_state.pt` | model + optimizer, for `--resume` |
+
+Every `--eval-every` game steps (default 2M) the trainer plays 192 games (model faction vs two
+random factions, each faction in turn) and computes K/D. If it beats the run's best,
+`best_model.pt` is overwritten. You can train as many runs as you like; they never overwrite
+each other. The demo lists all valid runs, and the **newest** one is the default model.
+
+What to watch in TensorBoard: `eval/vs_random_kd` (should climb well above 1.0),
+`game/decisive_rate`, `game/mean_length`, `rollout/ep_rew_mean`, `train/approx_kl`.
+
+---
+
+## 6. The demo
+
+* **The demo always plays the exact training conditions.** The server rebuilds the environment
+  only from the model's `config.json`. The observation builder is the same function used in
+  training (`RPSCore.observe`). A checkpoint that does not match (format, observation version,
+  observation size) is refused instead of silently misbehaving. The model plays deterministically
+  (mean action), the same way it was evaluated.
+* **Every visitor gets their own session.** Each WebSocket connection runs its own game.
+  Start / Stop / Reset only affect that browser tab. Commands go over the same WebSocket.
+* **Server protection.** At most `RPS_MAX_SESSIONS` (default 30) concurrent sessions. Commands
+  are whitelisted and rate-limited per session, and a session auto-pauses after 15 min without
+  input. Nginx caps each IP at 4 WebSockets and 5 REST requests/s. Model inference and the
+  simulation run in worker threads, so one session never blocks the others. The server only needs
+  the CPU build of PyTorch, and one demo step takes ~2 ms.
+
+Deploying a new model: train it, commit `backend/checkpoints/<name>/`, push. The newest valid
+checkpoint becomes the default.
+
+---
+
+## 7. Roadmap
+
+* **v3: three separate networks (one per faction), trained against each other.** Questions to
+  explore: what happens when one faction is smarter, and can a faction learn *not* to exterminate
+  its prey (the RPS paradox)? This needs self-play against a pool of older opponents, because
+  three learners chasing each other in a cyclic game easily become unstable. It would also bring
+  a team reward (e.g. faction survival) on top of the individual one.

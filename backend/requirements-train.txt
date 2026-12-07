@@ -1,0 +1,6 @@
+# Trening i testy lokalnie. Torch z CUDA (RTX 50xx wymaga CUDA 12.8+) zainstaluj NAJPIERW:
+#   pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+-r requirements.txt
+tensorboard==2.21.0
+pytest==9.1.1
+httpx2
