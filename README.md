@@ -158,21 +158,21 @@ docker compose up -d --build      # http://localhost:81
 
 ```powershell
 cd backend
-python run_training.py --name rps-2.0                          # 64M game steps (~1.9B samples), ~20 min on an RTX 5090
+python run_training.py --name rps-2.0                          # 32M game steps (~1B samples), ~25 min on an RTX 5090
 python run_training.py --name rps-2.0-quick --steps 2000000    # quick end-to-end check (~1 min)
-python run_training.py --name rps-2.0 --resume --steps 32000000   # continue training
+python run_training.py --name rps-2.0 --resume --steps 16000000   # continue training
 tensorboard --logdir runs                                      # live charts
 python evaluate.py --name rps-2.0                              # K/D vs random, self-play stats
 ```
 
 **Units.** A *game step* moves every agent of one game once. Every agent is one training sample,
-so 64M game steps × 30 agents = 1.9B samples.
+so 32M game steps × 30 agents ≈ 1B samples.
 
 ### How the training runs on the GPU
 
 Nothing goes back to the CPU during training except a few numbers for the logs.
 
-1. **Batched simulation.** 2048 games × 30 agents = 61,440 agents are simulated as one tensor.
+1. **Batched simulation.** 1024 games × 30 agents = 30,720 agents are simulated as one tensor.
    There are no Python loops over games or agents. Collision clusters are found by squaring the
    adjacency matrix (5 matrix products) instead of a loop.
 2. **CUDA Graphs.** One simulation step is ~200 tiny GPU kernels. Launching them one by one from
@@ -180,12 +180,16 @@ Nothing goes back to the CPU during training except a few numbers for the logs.
    therefore recorded once as a CUDA Graph and replayed with a single launch. This is ~10× faster
    (~23M samples/s for the simulation alone).
 3. **Own PPO (`app/ai/train.py`).** Rollout buffers, GAE and minibatch updates all live on the GPU.
-   One iteration = 32 steps × 61,440 agents ≈ 2M samples, then 5 epochs × 8 minibatches.
+   One iteration = 16 steps × 30,720 agents ≈ 0.5M samples, then 5 epochs × 8 minibatches.
+   An earlier setting (2048 games × 32 steps ≈ 2M samples per iteration) gave only 40 gradient
+   steps per 2M samples: the policy barely moved (approx_kl ≈ 0.003). Smaller iterations mean
+   4× more network updates per sample.
    stable-baselines3 was dropped because it moves every step through NumPy on the CPU.
 4. **bf16 autocast** on the tensor cores for the network (~1.7× faster updates). Log-probabilities
    and the PPO ratio stay in fp32.
 
-Measured on an RTX 5090 Laptop: **~1.8M samples/s** end-to-end. The old CPU + SB3 setup did ~15k/s.
+Measured on an RTX 5090 Laptop: **~0.7M samples/s** end-to-end with the current settings (~2M/s with
+the larger iterations, at the cost of far fewer updates). The old CPU + SB3 setup did ~15k/s.
 
 * **Fixed conditions.** Board 16×16, 10 agents per type, speed 0.5, vision 6, 400 steps per game
   (`EnvConfig` in `app/config.py`, overridable with CLI flags). `--resume` always continues with
@@ -212,7 +216,8 @@ each other. The demo lists all valid runs, and the **newest** one is the default
 
 What to watch in TensorBoard: `eval/vs_heuristic_kd` (target: above 1.0), `eval/vs_random_kd`,
 `eval/score`,
-`game/decisive_rate`, `game/mean_length`, `rollout/ep_rew_mean`, `train/approx_kl`.
+`game/decisive_rate`, `game/mean_length`, `rollout/ep_rew_mean`, `train/approx_kl`,
+`train/explained_variance` (how much of the returns the critic predicts; should be well above 0).
 
 ---
 

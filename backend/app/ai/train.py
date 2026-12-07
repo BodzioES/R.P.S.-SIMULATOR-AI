@@ -37,12 +37,15 @@ from .policies import RandomPolicy
 
 @dataclass
 class TrainConfig:
-    total_steps: int = 64_000_000      # kroki gry lacznie (64 mln * 30 agentow ~ 1.9 mld probek)
-    n_games: int = 2048                # gry liczone naraz na GPU
-    n_steps: int = 32                  # dlugosc rolloutu -> 32 * 2048 * 30 = 1 966 080 probek / iteracje
-    n_minibatches: int = 8             # ~245k probek w minibatchu
+    total_steps: int = 32_000_000      # kroki gry lacznie (32 mln * 30 agentow ~ 1 mld probek, ~25 min)
+    # Mniejsze iteracje = wiecej aktualizacji sieci na te sama liczbe probek. Przy 2048 grach
+    # x 32 krokach siec robila tylko 40 krokow uczenia na 2 mln probek i prawie sie nie zmieniala
+    # (approx_kl ~0.003, std stalo w miejscu).
+    n_games: int = 1024                # gry liczone naraz na GPU
+    n_steps: int = 16                  # dlugosc rolloutu -> 16 * 1024 * 30 = 491 520 probek / iteracje
+    n_minibatches: int = 8             # ~40-60k probek w minibatchu (tylko ruchy sieci)
     n_epochs: int = 5
-    learning_rate: float = 3e-4
+    learning_rate: float = 5e-4
     lr_final_frac: float = 0.1         # lr maleje liniowo do 10% wartosci poczatkowej
     ent_coef: float = 0.005
     clip_range: float = 0.2
@@ -55,7 +58,7 @@ class TrainConfig:
     hidden: list = field(default_factory=lambda: [256, 256])
     eval_every_steps: int = 2_000_000  # kroki gry miedzy ewaluacjami
     eval_games_per_type: int = 64
-    log_every_iters: int = 5
+    log_every_iters: int = 20
     amp: bool = True                   # bf16 na rdzeniach tensorowych (tylko GPU), ~1.7x szybciej
     device: str = "auto"
     seed: int = 42
@@ -295,6 +298,10 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
         b_obs, b_act, b_logp = buf_obs.reshape(batch, D), buf_act.reshape(batch, 2), buf_logp.reshape(batch)
         b_adv, b_ret = adv.reshape(batch), ret.reshape(batch)
         valid = buf_learn.reshape(batch).nonzero().squeeze(1)  # tylko ruchy wykonane przez siec
+        with torch.no_grad():
+            # explained variance: ile zmiennosci zwrotow tlumaczy krytyk (1 = idealnie, <=0 = nic)
+            v_ret, v_val = b_ret[valid], buf_val.reshape(batch)[valid]
+            explained_var = 1 - (v_ret - v_val).var() / v_ret.var().clamp(min=1e-8)
         mb_size = max(1, len(valid) // tcfg.n_minibatches)
         kl_sum = torch.zeros((), device=device)
         losses = torch.zeros(4, device=device)  # pg, value, entropia, clipfrac
@@ -348,6 +355,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                 "game/conversions": s[5] / games,
                 "train/policy_loss": l[0], "train/value_loss": l[1], "train/entropy": l[2],
                 "train/clip_fraction": l[3], "train/approx_kl": float(kl_sum) / n_mb,
+                "train/explained_variance": float(explained_var),
                 "train/learning_rate": lr, "train/action_std": float(model.log_std.detach().exp().mean()),
                 "time/samples_per_sec": sps * N,
             }
@@ -357,7 +365,8 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
             print(f"it {it + 1:>5}/{n_iters} | {game_steps:>13,} krokow gry | {sps * N / 1e6:5.1f} mln probek/s | "
                   f"nagroda/agent {row['rollout/ep_rew_mean']:7.2f} | rozstrzygniete {row['game/decisive_rate']:.2f} "
                   f"| dlugosc {row['game/mean_length']:5.0f} | kl {row['train/approx_kl']:.4f} "
-                  f"| std {row['train/action_std']:.2f}", flush=True)
+                  f"| std {row['train/action_std']:.2f} | krytyk: ev {row['train/explained_variance']:+.2f}, "
+                  f"loss {row['train/value_loss']:.3f}", flush=True)
             stats.zero_()
 
         if game_steps >= next_eval:

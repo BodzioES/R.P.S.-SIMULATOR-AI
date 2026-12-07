@@ -1,9 +1,9 @@
 """Trening modelu RPS (PPO na GPU, wspolna siec dla wszystkich agentow).
 
 Przyklady (z katalogu backend/, z aktywnym .venv):
-  python run_training.py --name rps-2.0                          # domyslnie 64 mln krokow gry
+  python run_training.py --name rps-2.0                          # domyslnie 32 mln krokow gry
   python run_training.py --name rps-2.0-test --steps 2000000     # szybki test calego potoku
-  python run_training.py --name rps-2.0 --resume --steps 32000000   # dotrenowanie
+  python run_training.py --name rps-2.0 --resume --steps 16000000   # dotrenowanie
 Postep:  tensorboard --logdir runs
 """
 import argparse
