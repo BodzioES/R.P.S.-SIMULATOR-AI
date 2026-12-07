@@ -25,7 +25,8 @@ def main():
     p.add_argument("--games", type=int, default=train_d.n_games, help="gry liczone naraz na GPU")
     p.add_argument("--rollout", type=int, default=train_d.n_steps, help="kroki na iteracje PPO")
     p.add_argument("--eval-every", type=int, default=train_d.eval_every_steps, help="kroki gry miedzy ewaluacjami")
-    p.add_argument("--lr", type=float, default=train_d.learning_rate)
+    p.add_argument("--lr", type=float, default=train_d.learning_rate,
+                   help="tempo uczenia PPO (domyslne jest do dostrajania po imitacji; od zera: 5e-4)")
     p.add_argument("--imitation-steps", type=int, default=train_d.imitation_steps,
                    help="start od nasladowania bota (0 = start od zera)")
     p.add_argument("--device", default=train_d.device, choices=["auto", "cuda", "cpu"])

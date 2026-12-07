@@ -50,7 +50,9 @@ class TrainConfig:
     n_steps: int = 16                  # dlugosc rolloutu -> 16 * 1024 * 30 = 491 520 probek / iteracje
     n_minibatches: int = 8             # ~40-60k probek w minibatchu (tylko ruchy sieci)
     n_epochs: int = 5
-    learning_rate: float = 5e-4
+    # Po imitacji PPO tylko dostraja dobra strategie, wiec male kroki. Przy 5e-4 polityka odplywala
+    # od bota w ~100 iteracjach (approx_kl ~0.01 na iteracje). Trening od zera: --lr 5e-4.
+    learning_rate: float = 1e-4
     lr_final_frac: float = 0.1         # lr maleje liniowo do 10% wartosci poczatkowej
     ent_coef: float = 0.005
     clip_range: float = 0.2

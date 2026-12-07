@@ -187,7 +187,9 @@ During the first half of PPO a **"leash" to the bot (kickstarting)** stays on: t
 extra term `w · |actor mean − bot move|²`, with `w` going linearly from 1 to 0. The policy can still
 change, but only where the reward clearly pays for it, not by accident in the first iterations.
 Without it, a run fell from K/D 1.14 to 0.66 against the bot within ~100 iterations. The log shows
-`od bota` (distance from the bot's moves) and its current weight.
+`od bota` (distance from the bot's moves) and its current weight. PPO also uses a small learning rate (1e-4) after imitation,
+because it only fine-tunes a good strategy. For training from scratch
+(`--imitation-steps 0`) use `--lr 5e-4`.
 `--imitation-steps 0` starts from scratch.
 
 ### How the training runs on the GPU
