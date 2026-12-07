@@ -86,7 +86,7 @@ Pure self-play drifted. Measured on saved checkpoints, the model learned to run 
 got **worse** against every other opponent the longer it trained (K/D vs the bot 0.94 → 0.78).
 It was adapting to its own copies instead of learning to play.
 
-So every new game picks its opponents (`opponent_mix`, default 50 / 25 / 25 %):
+So every new game picks its opponents (`opponent_mix`, default 20 / 20 / 60 %):
 
 | Game type | Who plays |
 |---|---|
@@ -95,6 +95,9 @@ So every new game picks its opponents (`opponent_mix`, default 50 / 25 / 25 %):
 | vs bot | one random faction = the network, the other two = the heuristic bot |
 
 The network only learns from moves it made itself (bot moves are masked out of the PPO loss).
+With 50 % self-play, a model that started from the imitated bot still drifted: within ~100
+iterations it learned to beat its own copies and fell from K/D 1.14 to 0.66 against the bot.
+Most games are therefore played against the bot, the opponent the model is supposed to beat.
 The heuristic bot (`app/ai/bots.py`) is two rules: *chase the nearest prey; if a predator is
 closer than 3, run from it.* It uses the same observation as the network, so it has no extra
 information.

@@ -59,7 +59,9 @@ class TrainConfig:
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     log_std_init: float = -0.5         # poczatkowy szum akcji: std ~0.6
-    opponent_mix: list = field(default_factory=lambda: [0.5, 0.25, 0.25])  # self-play, losowi, bot
+    # self-play, losowi, bot. Przy 50% self-play model po imitacji uczyl sie bic wlasne kopie
+    # i w ~100 iteracji spadal z K/D vs bot 1.14 do 0.66.
+    opponent_mix: list = field(default_factory=lambda: [0.2, 0.2, 0.6])
     imitation_steps: int = 3000        # start od nasladowania bota (0 = start od zera)
     imitation_lr: float = 1e-3
     critic_warmup_iters: int = 20      # po imitacji: najpierw sam krytyk, aktor czeka
