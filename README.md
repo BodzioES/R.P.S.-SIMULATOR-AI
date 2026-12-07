@@ -62,14 +62,22 @@ Observation per agent (`obs_dim = 5·K + 17`, with K = 8 → 57 numbers, all in 
 | Converted an enemy | **+1** (shared within the attacking group) | the actual goal |
 | Got converted | **−1** | teaches escaping |
 | Potential-based shaping: `F = γ·Φ(s') − Φ(s)`, `Φ = −d(prey) + min(d(predator), 2.5)` (scaled by board size) | small | points toward prey, and away from a predator **only when it is close** (danger radius 2.5). It provably does not change the optimal policy (Ng et al., 1999), so it cannot be "farmed". |
-| Near a wall / in a corner | −0.03 / −0.08 | no hiding in corners |
-| Not moving (position stays near its ~20-step average) | −0.02 | no camping |
+| Near a wall / in a corner | −0.003 / −0.008 | no hiding in corners |
+| Not moving (position stays near its ~20-step average) | −0.002 | no camping |
 | Draw (time ran out) | −1 | games should get decided |
 
 **Getting converted ends that agent's "life" for learning** (the GAE stops there). Otherwise the
 network learns that being eaten is almost free, because a converted agent immediately joins the
 stronger group and keeps scoring as its new team, so it never learns to run from predators. The
 first full run without this rule fell to K/D ≈ 0.67, worse than random.
+
+**Per-step penalties must stay tiny.** A conversion happens only a few times per 100 steps,
+while a penalty is paid every step. With −0.02 for not moving, standing still for 100 steps cost
+as much as the whole conversion game. The model learned *"keep moving at any price"*, ran into
+predators and ended at K/D ≈ 0.6, worse than random, in three runs in a row. Under that reward the
+heuristic bot (K/D ≈ 4.7 vs random) actually scored *lower* than the bad model. With penalties ÷10
+the ranking is right again: bot > model 2.2 against the bot, and the bad model is last. This can be
+checked offline by scoring fixed policies with the reward, before any training.
 
 ### Training opponents: self-play + bots
 
