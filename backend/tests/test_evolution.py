@@ -45,6 +45,8 @@ def test_population_fitness_matches_combined_score():
     from app.ai.evaluate import combined_score
     from app.ai.evolve import population_fitness
 
-    kd_r, kd_h = torch.tensor([10.8, 5.0, 1.0, 4.0]), torch.tensor([0.83, 1.12, 1.2, 0.0])
-    expected = [combined_score(r, h) for r, h in zip(kd_r.tolist(), kd_h.tolist())]
-    assert torch.allclose(population_fitness(kd_r, kd_h), torch.tensor(expected))
+    kd_r, kd_h = torch.tensor([10.8, 5.0, 1.0, 4.0, 11.4]), torch.tensor([0.83, 1.12, 1.2, 0.0, 4.16])
+    dec = torch.tensor([1.0, 0.95, 1.0, 1.0, 0.2])
+    expected = [combined_score(*x) for x in zip(kd_r.tolist(), kd_h.tolist(), dec.tolist())]
+    assert torch.allclose(population_fitness(kd_r, kd_h, dec), torch.tensor(expected))
+    assert combined_score(11.4, 4.16, 0.2) < combined_score(5.0, 1.12, 1.0)  # rps-evo-1 przegrywa z imitacja

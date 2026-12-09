@@ -5,7 +5,8 @@ a dwie pozostale przeciwnikiem. Liczymy ja przeciw dwom przeciwnikom:
   - losowym:  latwy przeciwnik, dobry model powinien go wyraznie wykorzystywac,
   - botowi heurystycznemu ("gon ofiare, uciekaj przed bliskim drapieznikiem"): kompetentny
     przeciwnik. K/D > 1 oznacza, ze model gra lepiej niz ta prosta strategia.
-Wynik laczny (score, combined_score) = K/D vs bot, karany gdy K/D vs losowi < 2; po nim wybierany jest best_model.
+Wynik laczny (score, combined_score) = K/D vs bot, karany gdy K/D vs losowi < 2 albo gdy w self-play
+konczy sie < 90% gier; po nim wybierany jest best_model.
 Gracz identyczny z przeciwnikiem ma K/D ~ 1.0 (gra jest symetryczna).
 
 Uwaga: koncowy udzial frakcji NIE jest dobra miara umiejetnosci. W RPS frakcja, ktora
@@ -84,17 +85,20 @@ def evaluate_vs_heuristic(act, env_cfg, reward_cfg, games_per_type=64, device="c
     return evaluate_vs(act, bot, env_cfg, reward_cfg, games_per_type, device, seed)
 
 
-RANDOM_KD_FLOOR = 2.0  # ponizej tego K/D vs losowi model jest karany proporcjonalnie
+RANDOM_KD_FLOOR = 2.0   # ponizej tego K/D vs losowi model jest karany proporcjonalnie
+DECISIVE_TARGET = 0.9   # ponizej tego odsetka rozstrzygnietych gier w self-play model jest karany
 
 
-def combined_score(kd_random: float, kd_heuristic: float) -> float:
+def combined_score(kd_random: float, kd_heuristic: float, decisive_rate: float = 1.0) -> float:
     """Wynik do wyboru best_model: liczy sie K/D vs bot.
 
     K/D vs losowi jest tylko progiem (RANDOM_KD_FLOOR) - powyzej niego nie daje
     nic wiecej, wiec model nie moze "nadrobic" slabej gry z botem bijac losowych.
+    decisive_rate (self-play) tez jest progiem: rps-evo-1 mial K/D vs bot ~4, ale gral tak
+    defensywnie, ze miedzy soba gry konczyly sie tylko w 20% (frakcje krazyly w nieskonczonosc).
     """
     kd_r, kd_h = max(kd_random, 0.0), max(kd_heuristic, 0.0)
-    return kd_h * min(1.0, kd_r / RANDOM_KD_FLOOR)
+    return kd_h * min(1.0, kd_r / RANDOM_KD_FLOOR) * min(1.0, max(decisive_rate, 0.0) / DECISIVE_TARGET)
 
 
 def evaluate_self_play(act, env_cfg, reward_cfg, n_games=64, device="cpu", seed=20_000):

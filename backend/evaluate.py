@@ -34,12 +34,14 @@ def main():
     print(f"Model vs losowi : K/D {vs['kd']:.2f} (losowy ~1.00, bot {bot['kd']:.2f}), przejec/gre "
           f"{vs['kills_per_game']:.1f}, udzial koncowy {vs['share']:.3f}")
     print(f"Model vs bot    : K/D {vh['kd']:.2f} (> 1.00 = model gra lepiej niz bot)")
-    print(f"Wynik laczny    : {combined_score(vs['kd'], vh['kd']):.2f}")
     print()
+    model_sp = None
     for label, act in (("Model self-play", policy.act), ("Losowi         ", RandomPolicy(0).act)):
         sp = evaluate_self_play(act, env, rew, 3 * a.games, a.device)
+        model_sp = model_sp or sp
         print(f"{label} : rozstrzygniete {sp['decisive_rate']:.2f}, srednia dlugosc "
               f"{sp['mean_length']:.0f}/{env.episode_length}, przejecia {sp['conversions']:.1f}")
+    print(f"\nWynik laczny    : {combined_score(vs['kd'], vh['kd'], model_sp['decisive_rate']):.2f}")
 
 
 if __name__ == "__main__":
