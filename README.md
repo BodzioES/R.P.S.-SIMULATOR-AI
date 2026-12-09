@@ -333,8 +333,13 @@ What to watch in TensorBoard: `eval/vs_heuristic_kd` (target: above 1.0), `eval/
   (mean action), the same way it was evaluated.
 * **Three ways to play:** Random, Bot (the heuristic) and AI, all on the same board, so you can
   compare them side by side.
-* **Game time.** The simulation runs at 30 steps/s, so a game lasts at most 400 / 30 ≈ 13.3 s.
-  The stats panel shows the elapsed time and how long the game took to finish.
+* **Game time and speed.** At 1× the simulation runs at 30 steps/s, so a game lasts at most
+  400 / 30 ≈ 13.3 s. The speed switch under the board (0.25× / 0.5× / 1× / 2×) changes only how
+  often the server computes a step, per session, so the model plays exactly the same game. The
+  stats panel shows the elapsed time and how long the game took to finish.
+* **Smooth playback.** The browser redraws the board on every display frame and interpolates agent
+  positions between consecutive server states, so the motion stays smooth even at 0.25× (7.5
+  states/s). The cost is that the picture runs one step behind the server.
 * **Every visitor gets their own session.** Each WebSocket connection runs its own game.
   Start / Stop / Reset only affect that browser tab. Commands go over the same WebSocket.
 * **Server protection.** At most `RPS_MAX_SESSIONS` (default 30) concurrent sessions. Commands

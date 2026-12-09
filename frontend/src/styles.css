@@ -199,6 +199,60 @@ h1 {
   gap: 20px;
 }
 
+.board-column {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.speed-control {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.speed-buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.speed-label {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.speed-control button {
+  padding: 6px 14px;
+  font-size: 13px;
+  font-family: 'JetBrains Mono', monospace;
+  border: 1px solid rgba(255, 255, 255, 0.04);
+  border-radius: 10px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.speed-control button:hover:not(:disabled) {
+  color: var(--text-primary);
+  box-shadow: 0 0 12px var(--accent-glow);
+}
+
+.speed-control button.active {
+  color: var(--text-primary);
+  border-color: var(--accent);
+  box-shadow: 0 0 12px var(--accent-glow);
+}
+
+.speed-control button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .board {
   background: #0a0a0c;
   border: 1px solid rgba(255, 255, 255, 0.04);
@@ -385,6 +439,11 @@ h1 {
 @media (max-width: 1100px) {
   .layout {
     flex-direction: column;
+  }
+
+  .board-column {
+    width: 100%;
+    max-width: 700px;
   }
 
   .board {

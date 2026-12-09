@@ -37,6 +37,7 @@ def test_trained_session_runs_with_checkpoint_conditions(client):
         st = next_of(ws, "state", lambda m: m["running"] and m["step"] > 2)
         assert st["policy"] == "AI (tiny)"
         assert st["board_size"] == SMALL.board_size
+        assert st["speed"] == 1.0
         assert st["seconds"] == pytest.approx(st["step"] * sessions.TICK_SECONDS, abs=0.01)
         assert len(st["agents"]) == SMALL.num_agents
         ws.send_json({"cmd": "stop"})
@@ -69,3 +70,17 @@ def test_session_limit(client, monkeypatch):
         next_of(a, "hello")
         with client.websocket_connect("/ws") as b:
             assert "full" in b.receive_json()["message"]
+
+
+def test_speed_changes_tick_rate_and_game_time(client):
+    with client.websocket_connect("/ws") as ws:
+        next_of(ws, "hello")
+        ws.send_json({"cmd": "speed", "value": 3})
+        assert "speed" in next_of(ws, "error")["message"]
+        ws.send_json({"cmd": "speed", "value": 0.5})
+        assert next_of(ws, "state")["speed"] == 0.5
+        ws.send_json({"cmd": "start", "mode": "random"})
+        st = next_of(ws, "state", lambda m: m["running"] and m["step"] > 2)
+        assert st["seconds"] == pytest.approx(st["step"] * sessions.TICK_SECONDS / 0.5, abs=0.01)
+        ws.send_json({"cmd": "reset"})
+        assert next_of(ws, "state", lambda m: m["step"] == 0)["seconds"] == 0

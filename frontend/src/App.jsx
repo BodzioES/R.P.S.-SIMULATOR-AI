@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import Board from "./components/Board.jsx";
 import Controls from "./components/Controls.jsx";
 import PopulationChart from "./components/PopulationChart.jsx";
+import SpeedControl from "./components/SpeedControl.jsx";
 import StatsPanel from "./components/StatsPanel.jsx";
 import { useWebSocket } from "./hooks/useWebSocket.js";
 
@@ -38,7 +39,14 @@ export default function App() {
       />
       {error && <div className="error-bar">{error}</div>}
       <div className="layout">
-        <Board snapshot={latest} />
+        <div className="board-column">
+          <Board snapshot={latest} />
+          <SpeedControl
+            speed={latest?.speed ?? 1}
+            disabled={!connected}
+            onChange={(value) => send({ cmd: "speed", value })}
+          />
+        </div>
         <div className="side">
           <StatsPanel snapshot={latest} />
           <h2>Populations</h2>
@@ -51,7 +59,7 @@ export default function App() {
                 {latest
                   ? `${latest.board_size}×${latest.board_size}, ${latest.agents.length} agents, ` +
                     `max ${latest.episode_length} steps ` +
-                    `(${(latest.episode_length * latest.tick_seconds).toFixed(1)} s)`
+                    `(${((latest.episode_length * latest.tick_seconds) / latest.speed).toFixed(1)} s)`
                   : "-"}
               </span>
             </p>

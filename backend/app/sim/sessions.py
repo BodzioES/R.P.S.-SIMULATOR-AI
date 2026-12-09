@@ -1,7 +1,7 @@
 """Simulation sessions: every WebSocket connection has its own independent game.
 
 Client commands (JSON):  {"cmd": "start", "mode": "random"|"heuristic"|"trained", "model": "<name>"?}
-                         {"cmd": "stop"}   {"cmd": "reset"}
+                         {"cmd": "stop"}   {"cmd": "reset"}   {"cmd": "speed", "value": 0.25|0.5|1|2}
 Server messages:         {"type": "hello", ...}  {"type": "state", ...}  {"type": "error", ...}
 """
 import asyncio
@@ -25,6 +25,7 @@ IDLE_STOP_SECONDS = int(os.getenv("RPS_IDLE_STOP_SECONDS", "900"))  # auto-pause
 TICK_SECONDS = DEMO_TICK_SECONDS
 WIN_PAUSE_SECONDS = 1.5
 CMD_MIN_INTERVAL = 0.1
+SPEEDS = (0.25, 0.5, 1.0, 2.0)  # playback speed: 1 = TICK_SECONDS per simulation step
 
 
 class ModelRegistry:
@@ -69,6 +70,8 @@ class Session:
         self.mode = None
         self.model_name = None
         self.running = False
+        self.speed = 1.0
+        self.elapsed = 0.0  # seconds of the current game at the speeds it was watched at
         self.last_cmd = 0.0
         self.last_activity = time.monotonic()
 
@@ -83,13 +86,13 @@ class Session:
 
     def state(self):
         cfg = self.core.cfg
-        snap = self.core.snapshot()
         label = {"random": "Random", "heuristic": "Bot (heuristic)",
                  "trained": f"AI ({self.model_name})"}.get(self.mode, "-")
         return {
             "type": "state",
-            **snap,
-            "seconds": round(snap["step"] * TICK_SECONDS, 2),  # game time at demo speed
+            **self.core.snapshot(),
+            "seconds": round(self.elapsed, 2),
+            "speed": self.speed,
             "running": self.running,
             "mode": self.mode,
             "policy": label,
@@ -133,7 +136,7 @@ class Session:
                     await self.send_error(f"Simulation error: {e}")
                 except Exception:
                     return
-            await asyncio.sleep(TICK_SECONDS)
+            await asyncio.sleep(TICK_SECONDS / self.speed)
 
     async def _tick(self):
         if self.running and time.monotonic() - self.last_activity > IDLE_STOP_SECONDS:
@@ -144,13 +147,21 @@ class Session:
         async with self.lock:
             if self.running and not self._game_over():
                 await asyncio.to_thread(self._advance)  # model + simulation outside the event loop
+                self.elapsed += TICK_SECONDS / self.speed
                 await self.send(self.state())
         if self._game_over():  # game over: a short pause to show the winner, then a new game
             await asyncio.sleep(WIN_PAUSE_SECONDS)
             async with self.lock:
                 if self.running and self._game_over():
-                    self.core.reset()
+                    self._new_game()
                     await self.send(self.state())
+
+    def _new_game(self, env_cfg=None):
+        if env_cfg is None:
+            self.core.reset()
+        else:
+            self.core = RPSBatch(env_cfg)
+        self.elapsed = 0.0
 
     def _game_over(self):
         return bool(self.core.done[0])
@@ -178,7 +189,11 @@ class Session:
             elif cmd == "stop":
                 self.running = False
             elif cmd == "reset":
-                self.core.reset()
+                self._new_game()
+            elif cmd == "speed":
+                if msg.get("value") not in SPEEDS:
+                    return await self.send_error(f"speed must be one of {list(SPEEDS)}.")
+                self.speed = float(msg["value"])
             else:
                 return await self.send_error(f"Unknown command: {cmd!r}")
             await self.send(self.state())
@@ -205,7 +220,7 @@ class Session:
             policy = RandomPolicy() if mode == "random" else HeuristicPolicy(env_cfg)
 
         if (mode, model) != (self.mode, self.model_name) or env_cfg != self.core.cfg or self._game_over():
-            self.core = RPSBatch(env_cfg)  # new game when the mode / model changes
+            self._new_game(env_cfg)  # new game when the mode / model changes
         self.policy, self.mode, self.model_name = policy, mode, model
         self.running = True
 
