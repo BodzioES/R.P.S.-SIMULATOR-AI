@@ -1,8 +1,8 @@
-# RPS Simulator AI — Rock-Paper-Scissors Multi-Agent + PPO
+# RPS Simulator AI — Rock-Paper-Scissors Multi-Agent: PPO + Evolution
 
 **Live demo:** https://rps-simulator.kuncrog.com/
 
-![Stack](https://img.shields.io/badge/stack-FastAPI%20%7C%20React%20%7C%20PPO-blue) ![Python](https://img.shields.io/badge/python-3.12-blue) ![Docker](https://img.shields.io/badge/docker-compose-blue)
+![Stack](https://img.shields.io/badge/stack-FastAPI%20%7C%20React%20%7C%20PPO%20%7C%20Evolution-blue) ![Python](https://img.shields.io/badge/python-3.12-blue) ![Docker](https://img.shields.io/badge/docker-compose-blue)
 
 ---
 
@@ -11,7 +11,7 @@
 | Layer | Technology | Version |
 |---|---|---|
 | Simulation | PyTorch tensors: thousands of games at once on the GPU, CUDA Graphs | 2.11 |
-| RL | Own PPO implementation, fully on the GPU (bf16 mixed precision) | |
+| Training | Own PPO and an evolution strategy (population of networks), fully on the GPU (bf16) | |
 | API | FastAPI + Uvicorn (WebSocket sessions) | 0.141 / 0.52 |
 | Frontend | React + Vite + Recharts | 18 / 5 / 2 |
 | Deploy | Docker Compose + Nginx + GitHub Actions (tests → deploy) | |
@@ -27,7 +27,7 @@ of agents never changes. A game ends when one type owns everyone, or as a draw a
 
 The whole simulation is a set of tensors of shape `(games, agents, ...)` (`app/env/core.py`).
 Each step computes **one distance matrix per game**, and collisions, observations and rewards all
-reuse it. The same code runs **G = 2048 games at once on the GPU** during training and
+reuse it. The same code runs **thousands of games at once on the GPU** during training and
 **one game on the CPU** in the demo, so the model always plays the exact simulation it learned in.
 
 ---
@@ -112,7 +112,7 @@ agents with one averaged reward, so nobody competed and the model only worked fo
 There is **no per-team "win" bonus**. When a game ends, every agent belongs to the winning type, so
 the bonus would carry no information.
 
-### How a model is judged: K/D vs random and vs the bot
+### How a model is judged
 
 In evaluation, one faction is played by the model and the other two by an opponent. **K/D** =
 conversions made ÷ conversions suffered by model-controlled agents. Playing against an identical
@@ -122,13 +122,25 @@ copy gives K/D ≈ 1.0. It is measured against two opponents:
 * **vs the heuristic bot**: a competent opponent. **K/D > 1.0 means the model plays better than
   the hand-written strategy.** This is the real target.
 
-`score = √(K/D vs random × K/D vs bot)`. The geometric mean means the model must be good against
-both, not just one. `best_model.pt` is selected by this score.
+The model also plays **self-play** games (all factions = the model), because that is what the
+demo shows. `best_model.pt` is selected by `combined_score` (`app/ai/evaluate.py`):
+
+```
+score = K/D vs bot × min(1, K/D vs random / 2) × min(1, finished self-play games / 0.9)
+                   × min(1, 0.2 / share of self-play time spent in corners)
+```
+
+* Only K/D vs the bot really counts. The other factors are floors that give nothing above them.
+  Farming random players can't make up for weak play against the bot.
+* *Finished self-play games* was added after `rps-evo-1`. It reached K/D ≈ 4 vs the bot but played
+  so defensively that only 27 % of its self-play games ended. In the demo the last three groups
+  chased each other along the walls forever.
+* *Time in corners* (closer than 2 to two walls at once) was added after `rps-evo-2`. It spent
+  51 % of the time in corners (the bot: 14 %) and ended 91 % of its games in the same quadrant.
 
 A faction's *final share* is **not** a good skill metric. In RPS a faction that wipes out its prey
 loses the only thing that kept its predator in check, and then usually loses the whole game
-(the "RPS paradox"). A hand-written "chase prey, flee predators closer than 3" heuristic reaches
-K/D ≈ 4 against random agents and still almost never wins. Final share is only logged.
+(the "RPS paradox"). Final share is only logged.
 
 ---
 
@@ -159,38 +171,104 @@ docker compose up -d --build      # http://localhost:81
 
 ## 5. Training (GPU)
 
+Two trainers share the simulation, the network and the evaluation:
+
 ```powershell
 cd backend
-python run_training.py --name rps-2.0                          # 32M game steps (~1B samples), ~25 min on an RTX 5090
+# evolution (the current model): start from a PPO model, 100 generations, ~20 min on an RTX 5090
+python run_evolution.py --name rps-evo-4 --init-from rps-2.6
+python run_evolution.py --name rps-evo-4 --resume --generations 50     # more generations
+python run_evolution.py --name rps-evo-x                               # imitate the bot first, then evolve
+
+# PPO: imitate the bot, then fine-tune with PPO
+python run_training.py --name rps-2.0                          # 32M game steps (~1B samples), ~25 min
 python run_training.py --name rps-2.0-quick --steps 2000000    # quick end-to-end check (~1 min)
 python run_training.py --name rps-2.0 --resume --steps 16000000   # continue training
-tensorboard --logdir runs                                      # live charts
-python evaluate.py --name rps-2.0                              # K/D vs random, self-play stats
+python run_training.py --name rps-2.7 --steps 4000000 --opponent-mix 0 0 1   # PPO vs the bot only
+
+tensorboard --logdir runs                                      # live charts (evo/*, eval/*, train/*)
+python evaluate.py --name rps-evo-4                            # full statistics, see below
 ```
 
 **Units.** A *game step* moves every agent of one game once. Every agent is one training sample,
 so 32M game steps × 30 agents ≈ 1B samples.
 
-### Step 0: imitate the bot, then improve with PPO
+### Step 1: imitate the bot (PPO and evolution)
 
-A training run first spends ~30 s on **imitation learning**: the actor learns, as plain supervised
-learning, to reproduce the heuristic bot's move for each observation (MSE). The network executes
-more and more of the moves itself (0 → 70 %, DAgger-style), so it also learns what to do in
-situations caused by its own mistakes. On the RTX 5090 this alone gives **K/D ≈ 5.0 vs random and
-≈ 1.1 vs the bot**. Every pure-PPO run from scratch had plateaued at ≈ 0.6–0.9.
+Training starts with ~30 s of **imitation learning**. As plain supervised learning, the actor
+learns to reproduce the heuristic bot's move for each observation (MSE). The network executes more
+and more of the moves itself (0 → 70 %, DAgger-style), so it also learns what to do in situations
+caused by its own mistakes. This alone gives **K/D ≈ 5.0 vs random and ≈ 1.1 vs the bot**. Every
+pure-PPO run from scratch had plateaued at ≈ 0.6–0.9.
 
-After that, the critic learns alone for 20 iterations, so random advantages from a fresh critic
-don't wreck the copied strategy. Then normal PPO tries to improve on the bot. The imitated model
-is evaluated first and becomes the first `best_model.pt`, so a run can never end below that level.
+### Step 2a: PPO fine-tuning (did not help)
 
-During the first half of PPO a **"leash" to the bot (kickstarting)** stays on: the loss gets an
-extra term `w · |actor mean − bot move|²`, with `w` going linearly from 1 to 0. The policy can still
-change, but only where the reward clearly pays for it, not by accident in the first iterations.
-Without it, a run fell from K/D 1.14 to 0.66 against the bot within ~100 iterations. The log shows
-`od bota` (distance from the bot's moves) and its current weight. PPO also uses a small learning rate (1e-4) after imitation,
-because it only fine-tunes a good strategy. For training from scratch
-(`--imitation-steps 0`) use `--lr 5e-4`.
-`--imitation-steps 0` starts from scratch.
+After imitation, the critic learns alone for 20 iterations, then PPO runs. The setup:
+
+* a small learning rate (1e-4),
+* a decaying **"leash" to the bot** (kickstarting: `w · |actor mean − bot move|²`, `w` 1 → 0),
+* mixed opponents (`--opponent-mix`, default 20 % self-play / 20 % random / 60 % bot; the network
+  only learns from its own moves).
+
+The imitated model is evaluated first and becomes the first `best_model.pt`.
+
+**Result:** in five runs (`rps-2.4` … `rps-2.8`), PPO always made the imitated policy *worse*.
+That held even against bot-only opponents, and it held on the reward PPO itself optimizes (logged
+per agent life as `reward/life`). The best PPO model is still the imitated starting point
+(`rps-2.6`: K/D 1.14 vs the bot).
+
+### Step 2b: evolution (the current model)
+
+`app/ai/evolve.py` drops gradients and the reward function. It selects directly on the score:
+
+1. **Population.** P = 32 copies of the actor are stored as stacked weights `W (P, out, in)`.
+   All members are evaluated at once: one batched matrix product (`baddbmm`, bf16) per layer, over
+   P × 48 games per opponent.
+2. **Fitness = `combined_score`.** Each generation, every member plays the bot, random players and
+   itself.
+3. **Selection.** The best 25 % survive unchanged. The rest are replaced by copies of random elites
+   plus Gaussian noise on the weights.
+4. **Self-adaptive mutation.** Every member carries its own σ; a child gets
+   `σ_parent · exp(0.2 · N(0, 1))`, clamped to [2e-3, 0.1].
+5. **Noise control.** Elites are re-evaluated every generation and their fitness is the mean of
+   all their evaluations. Otherwise the luckiest evaluation would win.
+6. **Saving.** Every 5 generations the best member gets the full evaluation and is saved as
+   `best_model.pt` when it beats the run's best. `population.pt` allows `--resume`.
+
+**Board-symmetric policy** (`app/ai/symmetry.py`, on by default). With the corner penalty,
+`rps-evo-3` still ended 65 % of its games in one quadrant. The network sees its position relative
+to the walls, so it can learn a pattern tied to one place on the board. The square board has 8
+symmetries (rotations by 90° and reflections). `symmetrize()` runs the actor on all 8 transformed
+observations, maps each move back to the board frame and averages them (direction = mean,
+speed = mean speed). The policy is then equivariant by construction: a rotated situation gives a
+rotated move, and no corner can be preferred. Each transform is a signed permutation of the
+57-number observation, applied with a single `gather`. The `symmetric` flag is stored in `model.pt`.
+
+### Results
+
+| Run | Method | K/D vs bot | won vs bot | K/D vs random | self-play finished | Problem |
+|---|---|---|---|---|---|---|
+| imitation only | supervised | ≈ 1.1 | – | ≈ 5.0 | – | |
+| `rps-2.6` | imitation + PPO | 1.14 | 43 % | 4.44 | 100 % | PPO only made it worse |
+| `rps-evo-1` | evolution | 4.20 | 96 % | 12.99 | **27 %** | endless chase in self-play |
+| `rps-evo-2` | + finished games | 3.88 | 88 % | 11.04 | 95 % | **51 %** of time in corners, one quadrant |
+| `rps-evo-3` | + corner penalty | 3.09 | 85 % | 4.85 | 90 % | 65 % of games end in one quadrant |
+| **`rps-evo-4`** | + symmetric policy, from `rps-2.6` | **3.37** | **92 %** | 5.27 | 91 % | – |
+
+`python evaluate.py --name rps-evo-4` (game time = seconds at demo speed, 30 steps/s):
+
+```
+Model vs random  : K/D  4.64 | win   1%, loss   1%, time limit  99% | win as ROCK   0%  PAPER   2%  SCISSORS   0% | game 13.2 s
+Model vs bot     : K/D  3.31 | win  92%, loss   8%, time limit   0% | win as ROCK  89%  PAPER  93%  SCISSORS  95% | game  4.1 s
+Bot vs random    : K/D  4.39 | win   0%, loss   0%, time limit 100% | win as ROCK   0%  PAPER   0%  SCISSORS   0% | game 13.3 s
+
+Model self-play  : winner ROCK  25%  PAPER  32%  SCISSORS  33%  none (time limit)  10% | in corners 0.19 | game  7.5 s
+Bot self-play    : winner ROCK  28%  PAPER  35%  SCISSORS  36%  none (time limit)   0% | in corners 0.14 | game  4.3 s
+Random self-play : winner ROCK   8%  PAPER   8%  SCISSORS   7%  none (time limit)  77% | in corners 0.07 | game 12.6 s
+```
+
+Against random players nobody wins: random agents scatter over the whole board, and nobody can
+catch the last ones in 400 steps. K/D is what counts there.
 
 ### How the training runs on the GPU
 
@@ -228,18 +306,19 @@ Every training run gets its own folder, `backend/checkpoints/<name>/`:
 | File | What |
 |---|---|
 | `config.json` | environment + reward config, hyperparameters, eval results (`best_score`, `best_vs_random`, `best_vs_heuristic`, `last_eval`, …); updated during training |
-| `best_model.pt` | the snapshot with the **highest score** (K/D vs random × vs bot) seen during this run; the demo plays this one |
+| `best_model.pt` | the snapshot with the **highest `combined_score`** seen during this run; the demo plays this one |
 | `model.pt` | the latest snapshot |
-| `train_state.pt` | model + optimizer, for `--resume` |
+| `train_state.pt` / `population.pt` | PPO model + optimizer / evolution population, for `--resume` (not committed) |
 
-Every `--eval-every` game steps (default 2M) the trainer plays 192 games vs random agents and
-192 games vs the bot (the model plays each faction in turn) and computes the score. If it beats
-the run's best,
+Every `--eval-every` game steps (PPO, default 2M) or generations (evolution, default 5) the
+trainer plays 192 games vs random agents, 192 games vs the bot (the model plays each faction in
+turn) and 128 self-play games, and computes the score. If it beats the run's best,
 `best_model.pt` is overwritten. You can train as many runs as you like; they never overwrite
 each other. The demo lists all valid runs, and the **newest** one is the default model.
 
 What to watch in TensorBoard: `eval/vs_heuristic_kd` (target: above 1.0), `eval/vs_random_kd`,
-`eval/score`,
+`eval/score`, `eval/self_play_decisive_rate`, `eval/self_play_corner_share`; for evolution
+`evo/fitness_max`, `evo/elite_avg_fitness`, `evo/sigma_median`; for PPO
 `game/decisive_rate`, `game/mean_length`, `rollout/ep_rew_mean`, `train/approx_kl`,
 `train/explained_variance` (how much of the returns the critic predicts; should be well above 0).
 
@@ -249,11 +328,13 @@ What to watch in TensorBoard: `eval/vs_heuristic_kd` (target: above 1.0), `eval/
 
 * **The demo always plays the exact training conditions.** The server rebuilds the environment
   only from the model's `config.json`. The observation builder is the same function used in
-  training (`RPSCore.observe`). A checkpoint that does not match (format, observation version,
+  training (`RPSBatch`). A checkpoint that does not match (format, observation version,
   observation size) is refused instead of silently misbehaving. The model plays deterministically
   (mean action), the same way it was evaluated.
 * **Three ways to play:** Random, Bot (the heuristic) and AI, all on the same board, so you can
   compare them side by side.
+* **Game time.** The simulation runs at 30 steps/s, so a game lasts at most 400 / 30 ≈ 13.3 s.
+  The stats panel shows the elapsed time and how long the game took to finish.
 * **Every visitor gets their own session.** Each WebSocket connection runs its own game.
   Start / Stop / Reset only affect that browser tab. Commands go over the same WebSocket.
 * **Server protection.** At most `RPS_MAX_SESSIONS` (default 30) concurrent sessions. Commands
@@ -269,6 +350,8 @@ checkpoint becomes the default.
 
 ## 7. Roadmap
 
+* **Faster self-play games.** `rps-evo-4` beats the bot 92 % of the time, but its self-play games
+  last longer than the bot's (7.5 s vs 4.3 s) and 10 % of them hit the time limit.
 * **v3: three separate networks (one per faction), trained against each other.** Questions to
   explore: what happens when one faction is smarter, and can a faction learn *not* to exterminate
   its prey (the RPS paradox)? This needs self-play against a pool of older opponents, because
