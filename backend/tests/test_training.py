@@ -102,9 +102,11 @@ def test_heuristic_bot_beats_random_and_ties_itself():
     assert 0.7 < evaluate_vs_heuristic(bot, SMALL, RewardConfig(), games_per_type=60)["kd"] < 1.4
 
 
-def test_combined_score_needs_both():
-    assert combined_score(4.0, 1.0) == pytest.approx(2.0)
+def test_combined_score_ranks_by_bot_kd():
+    assert combined_score(4.0, 1.0) == pytest.approx(1.0)
     assert combined_score(4.0, 0.0) == 0.0
+    assert combined_score(10.8, 0.83) < combined_score(5.0, 1.12)  # bicie losowych nie nadrabia gry z botem
+    assert combined_score(1.0, 1.2) == pytest.approx(0.6)  # ponizej progu vs losowi -> kara
 
 
 def test_imitation_learns_to_copy_the_bot():

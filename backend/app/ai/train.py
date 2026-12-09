@@ -228,7 +228,9 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
 
     # statystyki zbierane na GPU (odczyt raz na log, bez spowalniania petli)
     ep_ret = torch.zeros(E, device=device)
-    stats = torch.zeros(6, device=device)  # suma zwrotow, agentow, gier, rozstrzygnietych, dlugosci, przejec
+    life_ret = torch.zeros(E, device=device)  # nagroda w biezacym zyciu agenta (to optymalizuje PPO)
+    # suma zwrotow, agentow, gier, rozstrzygnietych, dlugosci, przejec, suma zwrotow zyc, zakonczonych zyc
+    stats = torch.zeros(8, device=device)
 
     print(f"Run: {run_dir.resolve()}")
     print(f"Urzadzenie: {device}" + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
@@ -312,11 +314,15 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                 buf_done[t] = agent_life_ended(done, info["converted"]).reshape(E).float()
 
                 ep_ret += buf_rew[t] * learn
+                life_ret += buf_rew[t] * learn
+                life_end = (buf_done[t] > 0) & learn
                 stats += torch.stack([
                     (ep_ret * done_e).sum(), (done_e & learn).sum().float(), done.sum().float(), term.sum().float(),
                     (info["length"] * done).sum().float(), (info["episode_conversions"] * done).sum().float(),
+                    (life_ret * life_end).sum(), life_end.sum().float(),
                 ])
                 ep_ret *= ~done_e
+                life_ret *= buf_done[t] == 0
                 new_mode, new_faction = sample_opponents()  # nowe gry dostaja nowych przeciwnikow
                 game_mode = torch.where(done, new_mode, game_mode)
                 game_faction = torch.where(done, new_faction, game_faction)
@@ -388,6 +394,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
             games = max(s[2], 1)
             row = {
                 "rollout/ep_rew_mean": s[0] / max(s[1], 1),
+                "rollout/life_rew_mean": s[6] / max(s[7], 1),
                 "game/decisive_rate": s[3] / games,
                 "game/mean_length": s[4] / games,
                 "game/conversions": s[5] / games,
@@ -402,7 +409,8 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                 for k, v in row.items():
                     tb.add_scalar(k, v, game_steps)
             print(f"it {it + 1:>5}/{n_iters} | {game_steps:>13,} krokow gry | {sps * N / 1e6:5.1f} mln probek/s | "
-                  f"nagroda/agent {row['rollout/ep_rew_mean']:7.2f} | rozstrzygniete {row['game/decisive_rate']:.2f} "
+                  f"nagroda/agent {row['rollout/ep_rew_mean']:7.2f} | nagroda/zycie {row['rollout/life_rew_mean']:6.2f} "
+                  f"| rozstrzygniete {row['game/decisive_rate']:.2f} "
                   f"| dlugosc {row['game/mean_length']:5.0f} | kl {row['train/approx_kl']:.4f} "
                   f"| std {row['train/action_std']:.2f} | krytyk: ev {row['train/explained_variance']:+.2f}, "
                   f"loss {row['train/value_loss']:.3f} | od bota {l[4]:.3f} (waga {ks_w:.2f})", flush=True)

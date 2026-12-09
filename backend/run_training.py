@@ -4,6 +4,7 @@ Przyklady (z katalogu backend/, z aktywnym .venv):
   python run_training.py --name rps-2.0                          # domyslnie 32 mln krokow gry
   python run_training.py --name rps-2.0-test --steps 2000000     # szybki test calego potoku
   python run_training.py --name rps-2.0 --resume --steps 16000000   # dotrenowanie
+  python run_training.py --name rps-2.7 --steps 4000000 --opponent-mix 0 0 1   # trening tylko vs bot
 Postep:  tensorboard --logdir runs
 """
 import argparse
@@ -29,6 +30,9 @@ def main():
                    help="tempo uczenia PPO (domyslne jest do dostrajania po imitacji; od zera: 5e-4)")
     p.add_argument("--imitation-steps", type=int, default=train_d.imitation_steps,
                    help="start od nasladowania bota (0 = start od zera)")
+    p.add_argument("--opponent-mix", type=float, nargs=3, default=train_d.opponent_mix,
+                   metavar=("SELF", "LOSOWI", "BOT"),
+                   help="udzialy przeciwnikow w treningu, np. 0 0 1 = sam bot (normalizowane do sumy 1)")
     p.add_argument("--device", default=train_d.device, choices=["auto", "cuda", "cpu"])
     p.add_argument("--seed", type=int, default=train_d.seed)
     # warunki gry (ignorowane przy --resume)
@@ -41,7 +45,8 @@ def main():
     env_cfg = EnvConfig(board_size=a.board_size, agents_per_type=a.agents_per_type,
                         episode_length=a.episode_length, speed=a.speed)
     tcfg = TrainConfig(total_steps=a.steps, n_games=a.games, n_steps=a.rollout, eval_every_steps=a.eval_every,
-                       learning_rate=a.lr, imitation_steps=a.imitation_steps, device=a.device, seed=a.seed)
+                       learning_rate=a.lr, imitation_steps=a.imitation_steps, opponent_mix=list(a.opponent_mix),
+                       device=a.device, seed=a.seed)
     train(a.name, env_cfg, RewardConfig(), tcfg, resume=a.resume)
 
 

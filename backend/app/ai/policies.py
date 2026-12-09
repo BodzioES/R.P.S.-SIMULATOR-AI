@@ -2,7 +2,7 @@
 
 Checkpoint to katalog checkpoints/<run>/ z plikami:
     config.json     - EnvConfig + RewardConfig + parametry treningu + wyniki ewaluacji
-    best_model.pt   - najlepszy model wg K/D vs losowi (uzywany w demo)
+    best_model.pt   - najlepszy model wg combined_score (uzywany w demo)
     model.pt        - ostatni zapisany model
     train_state.pt  - model + optymalizator (do --resume)
 Model jest ladowany TYLKO razem z jego config.json; kazda niezgodnosc konczy sie bledem,
