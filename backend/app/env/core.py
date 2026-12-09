@@ -1,21 +1,21 @@
-"""Silnik symulacji RPS w PyTorch: wiele gier naraz, na CPU albo GPU.
+"""RPS simulation engine in PyTorch: many games at once, on the CPU or the GPU.
 
-Stan G niezaleznych gier po N agentow to tensory:
-    pos   (G, N, 2)  pozycje
+The state of G independent games with N agents each is a set of tensors:
+    pos   (G, N, 2)  positions
     types (G, N)     0 = ROCK, 1 = PAPER, 2 = SCISSORS
-Kazda operacja dziala na calym batchu naraz (zero petli po grach i agentach), wiec na GPU
-tysiace gier licza sie w czasie zblizonym do jednej. Ta sama klasa sluzy do treningu
-(G = tysiace, device="cuda") i do demo (G = 1, device="cpu"), wiec model zawsze gra
-w dokladnie tej samej symulacji, w ktorej sie uczyl.
+Every operation runs on the whole batch (no loops over games or agents), so on the GPU
+thousands of games take about as long as one. The same class is used for training
+(G = thousands, device="cuda") and for the demo (G = 1, device="cpu"), so the model always plays
+exactly the simulation it learned in.
 
-CUDA Graphs: jeden krok to ~200 malych operacji na GPU. Wysylanie kazdej z osobna kosztuje
-wiecej niz samo liczenie, wiec na GPU krok jest raz "nagrywany" i potem odtwarzany jednym
-poleceniem. Dlatego caly stan siedzi w stalych buforach aktualizowanych w miejscu (copy_),
-a wyniki step()/observe() sa nadpisywane przy kolejnym kroku (trzeba je zuzyc lub skopiowac).
+CUDA Graphs: one step is ~200 small GPU operations. Launching each separately costs more than
+the computation itself, so on the GPU the step is "recorded" once and then replayed with a single
+call. That is why the whole state lives in fixed buffers updated in place (copy_), and the results
+of step()/observe() are overwritten by the next step (consume or copy them).
 
-`a` bije `b`  <=>  (a - b) % 3 == 1.
-Relacja innego agenta wzgledem mnie: (jego_typ - moj_typ) % 3
-    0 -> sojusznik, 1 -> drapieznik (bije mnie), 2 -> ofiara (ja ja bije).
+`a` beats `b`  <=>  (a - b) % 3 == 1.
+Relation of another agent to me: (their_type - my_type) % 3
+    0 -> ally, 1 -> predator (beats me), 2 -> prey (I beat it).
 """
 from types import SimpleNamespace
 
@@ -35,8 +35,8 @@ class RPSBatch:
     def __init__(self, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardConfig = RewardConfig(),
                  n_games: int = 1, device="cpu", seed=None, auto_reset: bool = False,
                  cuda_graph: bool | None = None):
-        """auto_reset: zakonczone gry od razu startuja od nowa wewnatrz step() (trening).
-        cuda_graph: nagrywanie kroku (domyslnie wlaczone na GPU)."""
+        """auto_reset: finished games restart immediately inside step() (training).
+        cuda_graph: record the step as a CUDA graph (on by default on the GPU)."""
         self.cfg, self.rcfg = env_cfg, reward_cfg
         self.G, self.N = n_games, env_cfg.num_agents
         self.device = torch.device(device)
@@ -57,7 +57,7 @@ class RPSBatch:
         self._inf = torch.full((), float("inf"), device=dev)
         self._base_types = torch.arange(3, device=dev).repeat_interleave(env_cfg.agents_per_type)
 
-        # --- stan (stale bufory, zmieniane tylko w miejscu) ---
+        # --- state (fixed buffers, only updated in place) ---
         self.pos = torch.zeros(G, N, 2, device=dev)
         self.types = self._base_types.expand(G, N).clone()
         self.steps = torch.zeros(G, dtype=torch.long, device=dev)
@@ -75,7 +75,7 @@ class RPSBatch:
     # ------------------------------------------------------------------ API
 
     def reset(self, mask=None):
-        """Nowe gry tam, gdzie mask (G,) == True (domyslnie wszystkie)."""
+        """New games where mask (G,) == True (all by default)."""
         if mask is None:
             mask = torch.ones(self.G, dtype=torch.bool, device=self.device)
         new_pos = self._random_positions(self.gen)
@@ -86,7 +86,7 @@ class RPSBatch:
         return self._obs
 
     def set_state(self, pos, types, steps=0):
-        """Ustawia stan wprost (testy). pos: (G, N, 2), types: (G, N)."""
+        """Sets the state directly (tests). pos: (G, N, 2), types: (G, N)."""
         self.pos.copy_(torch.as_tensor(pos, dtype=torch.float32).reshape(self.G, self.N, 2))
         self.types.copy_(torch.as_tensor(types, dtype=torch.long).reshape(self.G, self.N))
         self.steps.fill_(steps)
@@ -99,21 +99,21 @@ class RPSBatch:
         self._obs.copy_(self._build_obs(self.pos, self.types, self.steps, geo))
 
     def observe(self):
-        """(G, N, obs_dim) float32. Bufor nadpisywany przez kolejny step()/reset()."""
+        """(G, N, obs_dim) float32. The buffer is overwritten by the next step()/reset()."""
         return self._obs
 
     @property
     def populations(self):
-        """(G, 3) liczebnosc typow."""
+        """(G, 3) number of agents of each type."""
         return self._counts(self.types)
 
     def step(self, actions):
-        """actions: (G, N, 2) w [-1, 1].
+        """actions: (G, N, 2) in [-1, 1].
 
-        Zwraca (rewards (G, N), terminated (G,), truncated (G,), info). Przy auto_reset
-        obserwacja i stan dotycza juz nowych gier, a info opisuje gry, ktore sie skonczyly
-        ("length", "episode_conversions", "winner"). Bez auto_reset zakonczona gre trzeba
-        zresetowac recznie.
+        Returns (rewards (G, N), terminated (G,), truncated (G,), info). With auto_reset the
+        observation and state already belong to the new games, while info describes the games that
+        just ended ("length", "episode_conversions", "winner"). Without auto_reset a finished game
+        has to be reset manually.
         """
         actions = torch.as_tensor(actions, dtype=torch.float32, device=self.device).reshape(self.G, self.N, 2)
         if not self._use_graph:
@@ -129,7 +129,7 @@ class RPSBatch:
     def _capture(self):
         self._g_actions = torch.zeros(self.G, self.N, 2, device=self.device)
         snapshot = [t.clone() for t in self._state_tensors()]
-        # rozgrzewka na osobnym strumieniu (wymog CUDA Graphs), potem przywrocenie stanu
+        # warm-up on a side stream (required by CUDA Graphs), then restore the state
         stream = torch.cuda.Stream(self.device)
         stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(stream):
@@ -137,7 +137,7 @@ class RPSBatch:
                 self._step_impl(self._g_actions, None)
         torch.cuda.current_stream(self.device).wait_stream(stream)
         self._graph = torch.cuda.CUDAGraph()
-        # w grafie losujemy z domyslnego generatora CUDA (jest bezpieczny dla grafow)
+        # inside the graph, sample from the default CUDA generator (it is graph-safe)
         with torch.cuda.graph(self._graph):
             self._g_out = self._step_impl(self._g_actions, None)
         for buf, saved in zip(self._state_tensors(), snapshot):
@@ -147,15 +147,15 @@ class RPSBatch:
         return [self.pos, self.types, self.steps, self.total_conversions, self.done,
                 self.winner, self._ema, self._phi, self._obs]
 
-    # ------------------------------------------------------------------ krok
+    # ------------------------------------------------------------------ step
 
     def _step_impl(self, actions, gen):
         cfg, rc = self.cfg, self.rcfg
 
         a = actions.clamp(-1.0, 1.0)
-        a = a / torch.linalg.vector_norm(a, dim=-1, keepdim=True).clamp(min=1.0)  # dlugosc <= 1
+        a = a / torch.linalg.vector_norm(a, dim=-1, keepdim=True).clamp(min=1.0)  # length <= 1
         pos = self.pos + a * cfg.speed
-        pos = torch.where(pos < self.lo, 2 * self.lo - pos, pos)  # odbicie od scian
+        pos = torch.where(pos < self.lo, 2 * self.lo - pos, pos)  # bounce off the walls
         pos = torch.where(pos > self.hi, 2 * self.hi - pos, pos)
         pos = pos.clamp(self.lo, self.hi)
 
@@ -174,7 +174,7 @@ class RPSBatch:
             truncated = torch.zeros_like(terminated)
         done = terminated | truncated
 
-        # --- nagrody (per agent) ---
+        # --- rewards (per agent) ---
         r = rc.convert_bonus * credit - rc.converted_penalty * converted.float()
         phi_new = self._potential(geo) * (~terminated)[:, None]
         r = r + rc.shaping_coef * (rc.gamma * phi_new - self._phi)
@@ -189,15 +189,15 @@ class RPSBatch:
 
         info = {
             "populations": pops,                # (G, 3)
-            "conversions": converted.sum(dim=1),  # (G,) w tym kroku
-            "winner": winner,                   # (G,) -1 = brak
-            "length": steps,                    # (G,) dlugosc gry (wazne przy done)
-            "episode_conversions": total_conv,  # (G,) przejecia w calej grze (wazne przy done)
-            "captures": credit,                 # (G, N) ilu przeciwnikow przejal agent
-            "converted": converted,             # (G, N) czy agent zostal przejety
+            "conversions": converted.sum(dim=1),  # (G,) in this step
+            "winner": winner,                   # (G,) -1 = none
+            "length": steps,                    # (G,) game length (valid when done)
+            "episode_conversions": total_conv,  # (G,) conversions in the whole game (valid when done)
+            "captures": credit,                 # (G, N) how many opponents the agent converted
+            "converted": converted,             # (G, N) whether the agent was converted
         }
 
-        # --- zapis nowego stanu (w miejscu) ---
+        # --- write the new state (in place) ---
         self.pos.copy_(pos)
         self.types.copy_(types)
         self.steps.copy_(steps)
@@ -213,7 +213,7 @@ class RPSBatch:
         self._obs.copy_(self._build_obs(self.pos, self.types, self.steps, geo))
         return r, terminated, truncated, info
 
-    # ------------------------------------------------------------------ wnetrze
+    # ------------------------------------------------------------------ internals
 
     def _random_positions(self, gen):
         p = torch.rand(self.G, self.N, 2, generator=gen, device=self.device)
@@ -238,23 +238,23 @@ class RPSBatch:
         return dist, diff
 
     def _resolve_collisions(self, dist, types):
-        """Zderzenia liczone na 'klastrach' stykajacych sie agentow.
+        """Collisions are resolved on 'clusters' of touching agents.
 
-        W klastrze z dokladnie dwoma typami przegrany typ zamienia sie w zwyciezce.
-        Klaster z trzema typami = pat. Zwraca nowe typy, maske przejetych i 'zasluge'
-        zwyciezcow (ilu przegranych przypada na jednego zwyciezce).
+        In a cluster with exactly two types the losing type turns into the winning one.
+        A cluster with all three types is a stalemate. Returns the new types, the mask of converted
+        agents and the winners' 'credit' (how many losers fall to one winner).
         """
         G, N = self.G, self.N
         reach = ((dist <= 2 * self.cfg.agent_radius) | self._eye).float()
-        # spojne skladowe: domkniecie przechodnie przez podnoszenie macierzy sasiedztwa do kwadratu.
-        # Po k mnozeniach znamy sciezki dlugosci do 2^k, wiec ceil(log2 N) krokow wystarcza.
+        # connected components: transitive closure by repeatedly squaring the adjacency matrix.
+        # After k products all paths up to length 2^k are known, so ceil(log2 N) steps suffice.
         for _ in range(max(1, (N - 1).bit_length())):
             reach = (reach @ reach).clamp(max=1.0)
-        labels = torch.where(reach > 0, self._arange, N).amin(dim=-1)  # najmniejszy indeks w klastrze
+        labels = torch.where(reach > 0, self._arange, N).amin(dim=-1)  # smallest index in the cluster
 
         counts = torch.zeros(G, N * 3, device=self.device)
         counts.scatter_add_(1, labels * 3 + types, torch.ones(G, N, device=self.device))
-        c = counts.view(G, N, 3).gather(1, labels[..., None].expand(G, N, 3))  # typy w klastrze agenta
+        c = counts.view(G, N, 3).gather(1, labels[..., None].expand(G, N, 3))  # types in the agent's cluster
 
         pred = (types + 1) % 3
         prey = (types + 2) % 3
@@ -280,7 +280,7 @@ class RPSBatch:
         rc, cfg = self.rcfg, self.cfg
         b = cfg.board_size
         prey = torch.where(torch.isfinite(geo.prey_d), -rc.prey_weight * geo.prey_d / b, 0.0)
-        pred = rc.predator_weight * geo.pred_d.clamp(max=rc.danger_radius) / b  # inf -> bezpiecznie
+        pred = rc.predator_weight * geo.pred_d.clamp(max=rc.danger_radius) / b  # inf -> safe
         return prey + pred
 
     def _build_obs(self, pos, types, steps, geo):
@@ -288,7 +288,7 @@ class RPSBatch:
         b, R, K = cfg.board_size, cfg.vision_radius, cfg.vision_k
         kk = min(K, N - 1)
 
-        # K najblizszych sasiadow (od najblizszego), widoczni tylko w zasiegu wzroku
+        # the K nearest neighbors (nearest first), visible only within the vision radius
         dk, idx = geo.dist.topk(kk, dim=-1, largest=False)
         vis = dk <= R
         rel_k = geo.rel.gather(2, idx)

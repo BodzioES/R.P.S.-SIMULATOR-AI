@@ -4,10 +4,11 @@ __pycache__/
 .pytest_cache/
 node_modules/
 frontend/dist/
-# logi TensorBoard (duze, lokalne)
+# TensorBoard logs (large, local)
 backend/runs/
 runs/
-# checkpointy SA commitowane (backend/checkpoints/<run>/ z config.json + *.pt),
-# bo deploy na VPS robi git pull i serwer laduje z nich model
-# stan optymalizatora do --resume: potrzebny tylko lokalnie, serwer go nie uzywa
+# checkpoints ARE committed (backend/checkpoints/<run>/ with config.json + *.pt),
+# because the VPS deploy does a git pull and the server loads the model from them
+# optimizer / population state for --resume: needed only locally, the server does not use it
 backend/checkpoints/*/train_state.pt
+backend/checkpoints/*/population.pt

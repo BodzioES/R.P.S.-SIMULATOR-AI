@@ -21,7 +21,7 @@ def tiny_train_config(**kw):
 
 @pytest.fixture(scope="session")
 def tiny_run(tmp_path_factory):
-    """Mikro-trening na CPU (sekundy) -> kompletny checkpoint 'tiny' do testow."""
+    """Micro training on the CPU (seconds) -> a complete 'tiny' checkpoint for the tests."""
     from app.ai.train import train
 
     root = tmp_path_factory.mktemp("ckpt")

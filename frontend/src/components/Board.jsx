@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 
-// kolejnosc typow jak w backendzie: 0 = ROCK, 1 = PAPER, 2 = SCISSORS
+// type order as in the backend: 0 = ROCK, 1 = PAPER, 2 = SCISSORS
 const TYPE_INFO = [
   { color: "#9e9e9e", emoji: "🪨", glow: "rgba(158, 158, 158, 0.3)" },
   { color: "#60a5fa", emoji: "📄", glow: "rgba(96, 165, 250, 0.3)" },
@@ -18,7 +18,7 @@ export default function Board({ snapshot }) {
     ctx.clearRect(0, 0, size, size);
     if (!snapshot) return;
 
-    // rozmiar planszy i agentow przychodzi z serwera (z config.json modelu)
+    // board and agent size come from the server (from the model's config.json)
     const boardSize = snapshot.board_size;
     const cell = size / boardSize;
     const radiusPx = snapshot.agent_radius * cell;

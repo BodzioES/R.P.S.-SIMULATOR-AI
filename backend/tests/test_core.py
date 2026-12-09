@@ -5,10 +5,10 @@ from app.config import EnvConfig, RewardConfig
 from app.env.core import RPSBatch, beats
 
 ROCK, PAPER, SCISSORS = 0, 1, 2
-# nagrody bez kar pozycyjnych i shapingu -> latwo sprawdzic same przejecia
+# rewards without positional penalties and shaping -> conversions are easy to check
 PLAIN = RewardConfig(shaping_coef=0.0, wall_penalty=0.0, corner_penalty=0.0,
                      stagnation_penalty=0.0, draw_penalty=0.0)
-CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="brak GPU")
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
 
 
 def make(per_type=1, board=10.0, reward=PLAIN, games=1, auto_reset=False, **kw):
@@ -48,7 +48,7 @@ def test_three_types_in_one_cluster_is_stalemate():
 
 
 def test_chain_cluster_is_one_component():
-    # A-B dotykaja sie, B-C dotykaja sie, A-C nie -> jeden klaster
+    # A-B touch, B-C touch, A-C do not -> one cluster
     env = make()
     env.set_state([[2, 5], [2.9, 5], [3.8, 5]], [PAPER, ROCK, ROCK])
     _, term, *_ = env.step(zeros(env))
@@ -57,7 +57,7 @@ def test_chain_cluster_is_one_component():
 
 
 def test_long_chain_needs_several_squarings():
-    # lancuch 6 stykajacych sie agentow: paper na koncu przejmuje wszystkie kamienie
+    # a chain of 6 touching agents: the paper at the end converts all rocks
     env = make(per_type=2, board=20.0)
     pos = [[2 + 0.9 * i, 5] for i in range(5)] + [[18, 18]]
     env.set_state(pos, [PAPER, ROCK, ROCK, ROCK, ROCK, SCISSORS])
@@ -68,7 +68,7 @@ def test_long_chain_needs_several_squarings():
 def test_move_reflects_off_wall_and_caps_speed():
     env = make(speed=1.0)
     env.set_state([[0.6, 5], [5, 5], [8, 8]], [ROCK, ROCK, PAPER])
-    env.step(torch.tensor([[[-1.0, 0], [10, 0], [0, 0]]]))  # akcja 10 jest przycinana do dlugosci 1
+    env.step(torch.tensor([[[-1.0, 0], [10, 0], [0, 0]]]))  # action 10 is clipped to length 1
     assert float(env.pos[0, 0, 0]) == pytest.approx(2 * env.lo - (0.6 - 1.0))
     assert float(env.pos[0, 1, 0]) == pytest.approx(6.0)
 
@@ -95,7 +95,7 @@ def test_observation_shape_and_range():
 
 
 def test_observation_is_symmetric_across_factions():
-    """Przemianowanie typow (R->P->S->R) nie zmienia obserwacji: siec widzi tylko relacje."""
+    """Renaming the types (R->P->S->R) does not change the observation: the network only sees relations."""
     env = make(per_type=4, board=12.0)
     pos, types = env.pos.clone(), env.types.clone()
     obs_a = env.observe().clone()
@@ -107,7 +107,7 @@ def test_neighbor_relations():
     env = make(vision_k=2)
     env.set_state([[5, 5], [6, 5], [5, 3]], [ROCK, SCISSORS, PAPER])
     o = env.observe()[0, 0]
-    # najblizszy: scissors (ofiara) 1.0 w prawo, potem paper (drapieznik) 2.0 w dol
+    # nearest: scissors (prey) 1.0 to the right, then paper (predator) 2.0 down
     assert o[0:5].tolist() == pytest.approx([1 / 6, 0, 0, 1, 0])
     assert o[5:10].tolist() == pytest.approx([0, -2 / 6, 0, 0, 1])
 
@@ -151,7 +151,7 @@ def test_auto_reset_restarts_finished_games():
     _, term, _, info = env.step(zeros(env))
     assert term.tolist() == [True, False]
     assert int(info["winner"][0]) == PAPER and int(info["length"][0]) == 1
-    assert env.types[0].tolist() == [ROCK, PAPER, SCISSORS] and int(env.steps[0]) == 0  # nowa gra
+    assert env.types[0].tolist() == [ROCK, PAPER, SCISSORS] and int(env.steps[0]) == 0  # new game
     assert int(env.steps[1]) == 1
 
 

@@ -17,19 +17,19 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - name: Instalacja zaleznosci (torch CPU)
+      - name: Install dependencies (CPU torch)
         run: |
           pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt pytest httpx2
-      - name: Testy
+      - name: Tests
         run: python -m pytest tests -q
 
   deploy:
-    needs: test   # deploy tylko gdy testy przeszly
+    needs: test   # deploy only when the tests passed
     runs-on: ubuntu-latest
 
     steps:
-      - name: Deploy na VPS
+      - name: Deploy to the VPS
         uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.VPS_HOST }}

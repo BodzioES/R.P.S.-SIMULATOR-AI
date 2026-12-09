@@ -1,12 +1,12 @@
-"""Polityki sterujace agentami i ladowanie checkpointow.
+"""Policies that control agents, and checkpoint loading.
 
-Checkpoint to katalog checkpoints/<run>/ z plikami:
-    config.json     - EnvConfig + RewardConfig + parametry treningu + wyniki ewaluacji
-    best_model.pt   - najlepszy model wg combined_score (uzywany w demo)
-    model.pt        - ostatni zapisany model
-    train_state.pt  - model + optymalizator (do --resume)
-Model jest ladowany TYLKO razem z jego config.json; kazda niezgodnosc konczy sie bledem,
-zamiast po cichu dzialac w innych warunkach niz na treningu.
+A checkpoint is a directory checkpoints/<run>/ with:
+    config.json     - EnvConfig + RewardConfig + training parameters + evaluation results
+    best_model.pt   - the best model by combined_score (played by the demo)
+    model.pt        - the latest saved model
+    train_state.pt  - model + optimizer (PPO --resume), population.pt - population (evolution --resume)
+A model is loaded ONLY together with its config.json; any mismatch is an error instead of
+silently running in different conditions than in training.
 """
 import json
 import threading
@@ -40,7 +40,7 @@ def read_run_config(run_dir) -> dict:
     run_dir = Path(run_dir)
     path = run_dir / "config.json"
     if not path.exists():
-        raise CheckpointError(f"Brak {path}")
+        raise CheckpointError(f"Missing {path}")
     cfg = json.loads(path.read_text(encoding="utf-8"))
     if cfg.get("format") != CHECKPOINT_FORMAT:
         raise CheckpointError(f"{run_dir.name}: format {cfg.get('format')} != {CHECKPOINT_FORMAT}")
@@ -61,7 +61,7 @@ def model_file(run_dir) -> Path | None:
 
 
 def list_runs(checkpoints_dir) -> list[dict]:
-    """Poprawne checkpointy, najnowsze najpierw."""
+    """Valid checkpoints, newest first."""
     checkpoints_dir = Path(checkpoints_dir)
     if not checkpoints_dir.exists():
         return []
@@ -90,7 +90,7 @@ class TrainedPolicy:
         cfg = read_run_config(run_dir)
         path = model_file(run_dir)
         if path is None:
-            raise CheckpointError(f"{run_dir.name}: brak best_model.pt / model.pt")
+            raise CheckpointError(f"{run_dir.name}: no best_model.pt / model.pt")
 
         self.name = run_dir.name
         self.file = path.name
@@ -100,13 +100,13 @@ class TrainedPolicy:
         try:
             self.model = ActorCritic.load(path, device)
         except (RuntimeError, KeyError) as e:
-            raise CheckpointError(f"{self.name}: nie da sie wczytac {path.name}: {e}") from e
+            raise CheckpointError(f"{self.name}: cannot load {path.name}: {e}") from e
         if self.model.obs_dim != self.env_cfg.obs_dim:
-            raise CheckpointError(f"{self.name}: model oczekuje {self.model.obs_dim} liczb obserwacji, "
-                                  f"srodowisko daje {self.env_cfg.obs_dim}")
-        self._lock = threading.Lock()  # jeden model wspoldzielony przez wiele sesji
+            raise CheckpointError(f"{self.name}: the model expects {self.model.obs_dim} observation values, "
+                                  f"the environment provides {self.env_cfg.obs_dim}")
+        self._lock = threading.Lock()  # one model shared by many sessions
 
     def act(self, obs):
-        """Deterministycznie (srednia akcja) - tak samo jak w ewaluacji podczas treningu."""
+        """Deterministic (mean action), exactly as in the evaluation during training."""
         with self._lock:
             return self.model.act(obs, deterministic=True)

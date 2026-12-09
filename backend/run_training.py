@@ -1,11 +1,11 @@
-"""Trening modelu RPS (PPO na GPU, wspolna siec dla wszystkich agentow).
+"""PPO training of the RPS model (on the GPU, one network shared by all agents).
 
-Przyklady (z katalogu backend/, z aktywnym .venv):
-  python run_training.py --name rps-2.0                          # domyslnie 32 mln krokow gry
-  python run_training.py --name rps-2.0-test --steps 2000000     # szybki test calego potoku
-  python run_training.py --name rps-2.0 --resume --steps 16000000   # dotrenowanie
-  python run_training.py --name rps-2.7 --steps 4000000 --opponent-mix 0 0 1   # trening tylko vs bot
-Postep:  tensorboard --logdir runs
+Examples (from backend/, with the .venv active):
+  python run_training.py --name rps-2.0                          # 32M game steps by default
+  python run_training.py --name rps-2.0-test --steps 2000000     # quick test of the whole pipeline
+  python run_training.py --name rps-2.0 --resume --steps 16000000   # continue training
+  python run_training.py --name rps-2.7 --steps 4000000 --opponent-mix 0 0 1   # train vs the bot only
+Progress:  tensorboard --logdir runs
 """
 import argparse
 import sys
@@ -19,23 +19,23 @@ from app.config import EnvConfig, RewardConfig  # noqa: E402
 
 def main():
     env_d, train_d = EnvConfig(), TrainConfig()
-    p = argparse.ArgumentParser(description="RPS Simulator AI - trening PPO na GPU")
-    p.add_argument("--name", required=True, help="nazwa runu -> checkpoints/<name>/")
-    p.add_argument("--resume", action="store_true", help="dotrenuj istniejacy run (warunki z jego config.json)")
-    p.add_argument("--steps", type=int, default=train_d.total_steps, help="kroki gry lacznie (wszystkie gry)")
-    p.add_argument("--games", type=int, default=train_d.n_games, help="gry liczone naraz na GPU")
-    p.add_argument("--rollout", type=int, default=train_d.n_steps, help="kroki na iteracje PPO")
-    p.add_argument("--eval-every", type=int, default=train_d.eval_every_steps, help="kroki gry miedzy ewaluacjami")
+    p = argparse.ArgumentParser(description="RPS Simulator AI - PPO training on the GPU")
+    p.add_argument("--name", required=True, help="run name -> checkpoints/<name>/")
+    p.add_argument("--resume", action="store_true", help="continue an existing run (conditions from its config.json)")
+    p.add_argument("--steps", type=int, default=train_d.total_steps, help="total game steps (all games)")
+    p.add_argument("--games", type=int, default=train_d.n_games, help="games simulated at once on the GPU")
+    p.add_argument("--rollout", type=int, default=train_d.n_steps, help="steps per PPO iteration")
+    p.add_argument("--eval-every", type=int, default=train_d.eval_every_steps, help="game steps between evaluations")
     p.add_argument("--lr", type=float, default=train_d.learning_rate,
-                   help="tempo uczenia PPO (domyslne jest do dostrajania po imitacji; od zera: 5e-4)")
+                   help="PPO learning rate (the default is for fine-tuning after imitation; from scratch: 5e-4)")
     p.add_argument("--imitation-steps", type=int, default=train_d.imitation_steps,
-                   help="start od nasladowania bota (0 = start od zera)")
+                   help="start by imitating the bot (0 = from scratch)")
     p.add_argument("--opponent-mix", type=float, nargs=3, default=train_d.opponent_mix,
-                   metavar=("SELF", "LOSOWI", "BOT"),
-                   help="udzialy przeciwnikow w treningu, np. 0 0 1 = sam bot (normalizowane do sumy 1)")
+                   metavar=("SELF", "RANDOM", "BOT"),
+                   help="opponent shares in training, e.g. 0 0 1 = bot only (normalized to sum 1)")
     p.add_argument("--device", default=train_d.device, choices=["auto", "cuda", "cpu"])
     p.add_argument("--seed", type=int, default=train_d.seed)
-    # warunki gry (ignorowane przy --resume)
+    # game conditions (ignored with --resume)
     p.add_argument("--board-size", type=float, default=env_d.board_size)
     p.add_argument("--agents-per-type", type=int, default=env_d.agents_per_type)
     p.add_argument("--episode-length", type=int, default=env_d.episode_length)

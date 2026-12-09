@@ -54,7 +54,7 @@ def test_mismatched_checkpoint_is_rejected(tiny_run):
 
 
 def test_resume_keeps_checkpoint_conditions(tiny_run):
-    other = EnvConfig(board_size=20.0)  # ignorowane przy wznowieniu
+    other = EnvConfig(board_size=20.0)  # ignored on resume
     model = train("tiny", other, RewardConfig(), tiny_train_config(total_steps=64, eval_every_steps=10**9),
                   checkpoints_dir=tiny_run, log_dir=tiny_run / "runs", resume=True)
     assert model.obs_dim == SMALL.obs_dim
@@ -68,12 +68,12 @@ def test_existing_run_is_not_overwritten(tiny_run):
         train("tiny", SMALL, checkpoints_dir=tiny_run)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="brak GPU")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
 def test_training_runs_on_gpu(tmp_path):
     model = train("gpu", SMALL, RewardConfig(), tiny_train_config(device="cuda"),
                   checkpoints_dir=tmp_path, log_dir=tmp_path / "runs")
     assert next(model.parameters()).is_cuda
-    assert TrainedPolicy(tmp_path / "gpu").env_cfg == SMALL  # checkpoint z GPU laduje sie na CPU
+    assert TrainedPolicy(tmp_path / "gpu").env_cfg == SMALL  # a GPU checkpoint loads on the CPU
 
 
 def test_conversion_ends_agent_life():
@@ -87,12 +87,12 @@ def test_conversion_ends_agent_life():
 def test_gae_does_not_leak_rewards_across_a_conversion():
     from app.ai.train import compute_gae
 
-    # agent 0: przejety w kroku 0 (-1), potem w nowej druzynie zarabia +5
+    # agent 0: converted at step 0 (-1), then earns +5 in its new team
     rew = torch.tensor([[-1.0], [5.0]])
     val = torch.zeros(2, 1)
     done = torch.tensor([[1.0], [0.0]])
     adv = compute_gae(rew, val, done, torch.zeros(1), gamma=0.99, lam=0.95)
-    assert adv[0, 0] == pytest.approx(-1.0)  # zysk z nowego zycia nie "splaca" kary
+    assert adv[0, 0] == pytest.approx(-1.0)  # the gain from the new life does not "pay off" the penalty
     assert adv[1, 0] == pytest.approx(5.0)
 
 
@@ -105,8 +105,8 @@ def test_heuristic_bot_beats_random_and_ties_itself():
 def test_combined_score_ranks_by_bot_kd():
     assert combined_score(4.0, 1.0) == pytest.approx(1.0)
     assert combined_score(4.0, 0.0) == 0.0
-    assert combined_score(10.8, 0.83) < combined_score(5.0, 1.12)  # bicie losowych nie nadrabia gry z botem
-    assert combined_score(1.0, 1.2) == pytest.approx(0.6)  # ponizej progu vs losowi -> kara
+    assert combined_score(10.8, 0.83) < combined_score(5.0, 1.12)  # beating random players does not make up for play vs the bot
+    assert combined_score(1.0, 1.2) == pytest.approx(0.6)  # below the floor vs random -> penalty
 
 
 def test_imitation_learns_to_copy_the_bot():
@@ -116,9 +116,9 @@ def test_imitation_learns_to_copy_the_bot():
     torch.manual_seed(0)
     model = ActorCritic(SMALL.obs_dim, [64, 64])
     history = pretrain_from_bot(model, SMALL, RewardConfig(), "cpu", steps=600, n_games=64, log_every=10**9)
-    assert history[-1][1] < 0.5 * history[0][1]  # blad wzgledem bota spada co najmniej o polowe
+    assert history[-1][1] < 0.5 * history[0][1]  # the error vs the bot at least halves
     kd = evaluate_vs_random(lambda o: model.act(o, True), SMALL, RewardConfig(), games_per_type=40)["kd"]
-    assert kd > 2.0  # skopiowana strategia wyraznie bije losowych
+    assert kd > 2.0  # the copied strategy clearly beats random players
 
 
 def test_imitation_result_is_recorded(tiny_run):

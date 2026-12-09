@@ -1,30 +1,31 @@
-"""Trening ewolucyjny: populacja sieci, najlepsze przekazuja wagi slabszym (bez PPO).
+"""Evolutionary training: a population of networks, the best pass their weights on (no PPO).
 
-Dlaczego: PPO po imitacji bota w kazdym tescie (rps-2.4..2.8) psulo gre - nawet przy samych
-przeciwnikach-botach spadala zarowno nagroda, ktora PPO optymalizuje, jak i K/D vs bot.
-Ewolucja omija ten problem: nie uzywa gradientu ani funkcji nagrody, tylko bezposrednio
-wyniku, o ktory chodzi (K/D vs bot, przy zachowanej grze z losowymi).
+Why: PPO fine-tuning after imitating the bot degraded the play in every run (rps-2.4 .. 2.8). Even
+against bot-only opponents both the reward PPO optimizes and the K/D vs the bot went down.
+Evolution sidesteps that: it uses neither gradients nor the reward function, only the score we
+actually care about.
 
-Jedno pokolenie:
-  1. ocena: kazdy z P osobnikow gra games_per_member gier (jego siec steruje jedna frakcja,
-     bot heurystyczny dwiema pozostalymi). Wszystkie P * games_per_member gier liczone naraz
-     na GPU, siec kazdego osobnika liczona jednym batchowanym mnozeniem macierzy.
-     To samo vs gracze losowi. fitness = wynik jak przy wyborze best_model (combined_score):
-     K/D vs bot, karany, gdy K/D vs losowi spada ponizej progu albo gdy w self-play (wszystkie
-     frakcje gra ta sama siec) za malo gier sie konczy albo agenci za dlugo siedza w katach.
-  2. selekcja: elite_frac najlepszych przezywa bez zmian; reszte zastepuja kopie losowych elit
-     z mutacja (szum gaussowski na wagach aktora).
-  3. Kazdy osobnik ma wlasna sile mutacji sigma, ktora tez ewoluuje (dziecko dostaje
-     sigma rodzica * exp(tau * N(0, 1))), wiec populacja sama dobiera, jak mocno zmieniac wagi.
+One generation:
+  1. evaluation: each of the P members plays games_per_member games where its network controls one
+     faction and the heuristic bot the other two; the same against random players; and self-play
+     games where all factions play its network. All games run at once on the GPU and each member's
+     network is one batched matrix product. fitness = the same score as for best_model
+     (combined_score): K/D vs the bot, reduced when K/D vs random falls below the floor, when too few
+     self-play games end, or when agents camp in the corners.
+  2. selection: the elite_frac best survive unchanged; the rest are replaced by copies of random
+     elites with a mutation (Gaussian noise on the actor weights).
+  3. Each member has its own mutation strength sigma, which evolves too (a child gets the parent's
+     sigma * exp(tau * N(0, 1))), so the population tunes how strongly to change the weights.
 
-Szum oceny: jedna ocena jest szumna, a wybieranie maksimum z szumnych wynikow faworyzuje
-szczesciarzy. Dlatego elity sa oceniane ponownie w kazdym pokoleniu, a ich fitness to srednia
-ze wszystkich ocen. Co eval_every pokolen najlepszy osobnik (wg sredniej) przechodzi pelna
-ewaluacje jak w PPO i, jesli bije dotychczasowy wynik, zostaje zapisany jako best_model.pt.
+Evaluation noise: a single evaluation is noisy and taking the maximum of noisy scores favors the
+lucky ones. So elites are re-evaluated every generation and their fitness is the mean of all their
+evaluations. Every eval_every generations the best member (by that mean) gets the full evaluation,
+as in PPO, and is saved as best_model.pt when it beats the best score so far.
+
+By default the policy is board-symmetric (app/ai/symmetry.py).
 """
 import copy
 import json
-import math
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -33,7 +34,8 @@ import torch
 
 from ..config import CHECKPOINT_FORMAT, OBS_VERSION, EnvConfig, RewardConfig
 from .bots import HeuristicPolicy
-from .evaluate import CORNER_MAX, DECISIVE_TARGET, RANDOM_KD_FLOOR, combined_score, evaluate_self_play, evaluate_vs_heuristic, evaluate_vs_random, play
+from .evaluate import (CORNER_MAX, DECISIVE_TARGET, RANDOM_KD_FLOOR, combined_score, evaluate_self_play,
+                       evaluate_vs_heuristic, evaluate_vs_random, play)
 from .imitation import pretrain_from_bot
 from .model import ActorCritic
 from .policies import RandomPolicy
@@ -45,26 +47,26 @@ from .train import RunWriter, _now, _tensorboard
 class EvolutionConfig:
     population: int = 32
     generations: int = 100
-    games_per_member: int = 48       # gier na osobnika w pokoleniu (po rowno kazda frakcja)
-    elite_frac: float = 0.25         # ile najlepszych przezywa i zostaje rodzicami
-    sigma_init: float = 0.01         # poczatkowa sila mutacji (odchylenie szumu na wagach)
-    # rps-evo-3: przy 1e-4 sigma zjechala do ~0.0001 w ~90 pokolen i populacja przestala sie zmieniac
+    games_per_member: int = 48       # games per member and generation (each faction equally often)
+    elite_frac: float = 0.25         # share of the best that survive and become parents
+    sigma_init: float = 0.01         # initial mutation strength (std of the weight noise)
+    # rps-evo-3: with 1e-4 sigma decayed to ~0.0001 within ~90 generations and the population froze
     sigma_min: float = 2e-3
     sigma_max: float = 0.1
-    sigma_tau: float = 0.2           # jak szybko ewoluuje sama sigma
-    imitation_steps: int = 3000      # start: imitacja bota (gdy brak init_from)
+    sigma_tau: float = 0.2           # how fast sigma itself evolves
+    imitation_steps: int = 3000      # start: imitate the bot (when there is no init_from)
     imitation_lr: float = 1e-3
-    init_from: str = ""              # albo start z best_model.pt innego runu
+    init_from: str = ""              # or start from another run's best_model.pt
     hidden: tuple = (256, 256)
-    symmetric: bool = True           # ruch usredniany po 8 obrotach/odbiciach planszy (app/ai/symmetry.py)
-    eval_every: int = 5              # pokolen miedzy pelnymi ewaluacjami
+    symmetric: bool = True           # move averaged over the 8 board rotations/reflections
+    eval_every: int = 5              # generations between full evaluations
     eval_games_per_type: int = 64
     device: str = "auto"
     seed: int = 42
 
 
 class Population:
-    """P kopii aktora jako stos wag: Linear(i) -> W (P, out, in), b (P, out)."""
+    """P copies of the actor stored as stacked weights: Linear(i) -> W (P, out, in), b (P, out)."""
 
     def __init__(self, base: ActorCritic, size: int, symmetric: bool = False, fast: bool = False):
         self.symmetric, self.fast = symmetric, fast
@@ -78,10 +80,10 @@ class Population:
 
     @torch.no_grad()
     def forward(self, obs):
-        """obs (P, M, D) -> ruch (P, M, 2); tanh miedzy warstwami jak w ActorCritic.
+        """obs (P, M, D) -> move (P, M, 2); tanh between layers, as in ActorCritic.
 
-        Przy fast=True (GPU) liczone w bf16: ~1.5x szybciej, a mutacje (sigma >= 2e-3) sa i tak
-        wieksze niz dokladnosc bf16. Pelna ewaluacja i demo licza w fp32 (ActorCritic.act).
+        With fast=True (GPU) it runs in bf16: ~1.5x faster, and the mutations (sigma >= 2e-3) are
+        larger than the bf16 precision anyway. The full evaluation and the demo run in fp32.
         """
         x = obs
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.fast and obs.is_cuda):
@@ -93,19 +95,19 @@ class Population:
 
     @torch.no_grad()
     def act(self, flat):
-        """flat (P * X, D), kolejne bloki po X naleza do kolejnych osobnikow -> ruch (P * X, 2)."""
+        """flat (P * X, D), consecutive blocks of X rows belong to consecutive members -> move (P * X, 2)."""
         P, D = self.size, flat.shape[-1]
         if not self.symmetric:
             return self.forward(flat.view(P, -1, D)).reshape(-1, 2)
 
-        def batched(o8):  # (P*X, 8, D) -> (P*X, 8, 2), jedno mnozenie na osobnika dla wszystkich 8 wersji
+        def batched(o8):  # (P*X, 8, D) -> (P*X, 8, 2): one product per member for all 8 versions
             return self.forward(o8.reshape(P, -1, D)).reshape(-1, 8, 2)
 
         return symmetrize(batched, flat)
 
     @torch.no_grad()
     def copy_and_mutate(self, child_idx, parent_idx, sigma, gen):
-        """Dzieci child_idx dostaja wagi rodzicow parent_idx + szum o sile sigma (per dziecko)."""
+        """Children child_idx get the weights of parents parent_idx + noise of strength sigma (per child)."""
         for p in self.params():
             noise = torch.randn(p[child_idx].shape, generator=gen, device=p.device)
             s = sigma.view(-1, *([1] * (p.dim() - 1)))
@@ -128,10 +130,9 @@ class Population:
 
 
 def evaluate_population(pop: Population, opponent_act, env_cfg, reward_cfg, games_per_member, device, seed):
-    """K/D (P,) kazdego osobnika: jego siec gra jedna frakcja, opponent_act dwiema pozostalymi."""
+    """K/D (P,) of each member: its network plays one faction, opponent_act the other two."""
     P, M = pop.size, games_per_member
-    faction = (torch.arange(P * M, device=device) % 3)  # gry osobnika p: indeksy p*M .. p*M+M-1
-
+    faction = torch.arange(P * M, device=device) % 3  # games of member p: indices p*M .. p*M+M-1
     res = play(pop.act, opponent_act, env_cfg, reward_cfg, faction, device, seed)
     kills = res["kills"][:, 0].view(P, M).sum(1)
     deaths = res["deaths"][:, 0].view(P, M).sum(1)
@@ -139,10 +140,9 @@ def evaluate_population(pop: Population, opponent_act, env_cfg, reward_cfg, game
 
 
 def population_self_play(pop: Population, env_cfg, reward_cfg, games_per_member, device, seed):
-    """Self-play: wszystkie frakcje gra siec osobnika. Zwraca (odsetek gier rozstrzygnietych (P,),
-    udzial czasu agentow w kacie (P,))."""
+    """Self-play: all factions play the member's network. Returns (share of finished games (P,),
+    share of agent time spent in corners (P,))."""
     P, M = pop.size, games_per_member
-
     res = play(pop.act, pop.act, env_cfg, reward_cfg, torch.full((P * M,), -1, device=device), device, seed)
     decisive = (res["winner"] >= 0).float().view(P, M).mean(1)
     corner = res["corner_steps"].view(P, M).sum(1) / res["model_steps"].view(P, M).sum(1).clamp(min=1)
@@ -150,7 +150,7 @@ def population_self_play(pop: Population, env_cfg, reward_cfg, games_per_member,
 
 
 def population_fitness(kd_random, kd_bot, decisive_rate, corner_share):
-    """To samo kryterium co przy wyborze best_model (combined_score), dla calej populacji naraz."""
+    """The same criterion as for best_model (combined_score), for the whole population at once."""
     return (kd_bot.clamp(min=0) * (kd_random.clamp(min=0) / RANDOM_KD_FLOOR).clamp(max=1.0)
             * (decisive_rate.clamp(min=0) / DECISIVE_TARGET).clamp(max=1.0)
             * (CORNER_MAX / corner_share.clamp(min=1e-9)).clamp(max=1.0))
@@ -165,13 +165,13 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
         env_cfg = EnvConfig.from_dict(data["env"])
         reward_cfg = RewardConfig.from_dict(data["reward"])
     elif run_dir.exists() and any(run_dir.iterdir()):
-        raise FileExistsError(f"{run_dir} juz istnieje. Podaj inna nazwe (--name) albo --resume.")
+        raise FileExistsError(f"{run_dir} already exists. Pick another --name or use --resume.")
     if ecfg.init_from and not resume:
         src = json.loads((Path(checkpoints_dir) / ecfg.init_from / "config.json").read_text(encoding="utf-8"))
-        env_cfg = EnvConfig.from_dict(src["env"])  # start z cudzych wag = jego warunki gry
+        env_cfg = EnvConfig.from_dict(src["env"])  # starting from another run's weights = its game conditions
         reward_cfg = RewardConfig.from_dict(src["reward"])
     if env_cfg.episode_length <= 0:
-        raise ValueError("Do treningu potrzebny jest skonczony episode_length.")
+        raise ValueError("Training needs a finite episode_length.")
 
     device = torch.device("cuda" if ecfg.device == "auto" and torch.cuda.is_available()
                           else ("cpu" if ecfg.device == "auto" else ecfg.device))
@@ -186,20 +186,19 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
     D = env_cfg.obs_dim
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    # --- osobnik bazowy (krytyk i log_std tylko po to, by zapisany plik byl zwyklym ActorCritic) ---
+    # --- base member (the critic and log_std only make the saved file a regular ActorCritic) ---
     if resume:
         base = ActorCritic.load(run_dir / "model.pt", device)
+        ecfg.symmetric = bool(data["training"].get("symmetric", False))  # as in the existing run
     elif ecfg.init_from:
         base = ActorCritic.load(Path(checkpoints_dir) / ecfg.init_from / "best_model.pt", device)
     else:
         base = ActorCritic(D, list(ecfg.hidden)).to(device)
-    if resume:
-        ecfg.symmetric = bool(data["training"].get("symmetric", False))  # jak w istniejacym runie
     base.symmetric = ecfg.symmetric
     pop = Population(base, P, ecfg.symmetric, fast=True)
     sigma = torch.full((P,), ecfg.sigma_init, device=device)
-    fit_sum = torch.zeros(P, device=device)   # suma ocen (dla sredniej)
-    fit_n = torch.zeros(P, device=device)     # liczba ocen
+    fit_sum = torch.zeros(P, device=device)   # sum of evaluations (for the mean)
+    fit_n = torch.zeros(P, device=device)     # number of evaluations
     start_gen = 0
 
     if resume:
@@ -225,20 +224,20 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
     tb = _tensorboard(log_dir, run_name)
 
     print(f"Run: {run_dir.resolve()}")
-    print(f"Urzadzenie: {device}" + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
-    print(f"Ewolucja: populacja {P}, elity {n_elite}, {ecfg.games_per_member} gier na osobnika "
-          f"= {P * ecfg.games_per_member} gier na pokolenie, polityka symetryczna: "
-          f"{'tak' if ecfg.symmetric else 'nie'}\n")
+    print(f"Device: {device}" + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
+    print(f"Evolution: population {P}, elites {n_elite}, {ecfg.games_per_member} games per member "
+          f"= {P * ecfg.games_per_member} games per generation, symmetric policy: "
+          f"{'yes' if ecfg.symmetric else 'no'}\n")
 
     if not resume and not ecfg.init_from and ecfg.imitation_steps > 0:
-        print(f"Imitacja bota: {ecfg.imitation_steps} krokow uczenia nadzorowanego...")
+        print(f"Imitating the bot: {ecfg.imitation_steps} supervised steps...")
         history = pretrain_from_bot(base, env_cfg, reward_cfg, device, ecfg.imitation_steps,
                                     lr=ecfg.imitation_lr, seed=ecfg.seed + 3)
         writer.update_results(imitation={"steps": ecfg.imitation_steps, "loss": history})
         pop = Population(base, P, ecfg.symmetric, fast=True)
         print()
     if not resume:
-        # osobnik 0 = czysty start, reszta = start + mutacja
+        # member 0 = the unchanged start, the rest = start + mutation
         rest = torch.arange(1, P, device=device)
         pop.copy_and_mutate(rest, torch.zeros_like(rest), sigma[rest], gen)
 
@@ -268,15 +267,14 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
             for prefix, res in (("vs_random", vs_r), ("vs_heuristic", vs_h), ("self_play", sp)):
                 for k, v in res.items():
                     tb.add_scalar(f"eval/{prefix}_{k}", v, generation)
-        print(f"[eval]  pokolenie {generation:>4} | osobnik {i:>3} | K/D vs losowi {vs_r['kd']:.2f} | "
-              f"K/D vs bot {vs_h['kd']:.2f} (cel > 1.0) | self-play rozstrz. {sp['decisive_rate']:.2f}, w kacie {sp['corner_share']:.2f} | "
-              f"wynik {score:.2f}"
-              + ("  <- nowy best_model" if improved else ""), flush=True)
+        print(f"[eval]  generation {generation:>4} | member {i:>3} | K/D vs random {vs_r['kd']:.2f} | "
+              f"K/D vs bot {vs_h['kd']:.2f} (target > 1.0) | self-play finished {sp['decisive_rate']:.2f}, "
+              f"in corners {sp['corner_share']:.2f} | score {score:.2f}"
+              + ("  <- new best_model" if improved else ""), flush=True)
 
     bot = HeuristicPolicy(env_cfg).act
     t0 = time.time()
     last_gen = start_gen + ecfg.generations
-    best = 0
     for g in range(start_gen, last_gen):
         t_gen = time.time()
         seed = ecfg.seed * 1000 + g
@@ -284,8 +282,8 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
         kd_r = evaluate_population(pop, RandomPolicy(seed).act, env_cfg, reward_cfg, ecfg.games_per_member,
                                    device, seed + 500)
         dec, corner = population_self_play(pop, env_cfg, reward_cfg, ecfg.games_per_member, device, seed + 900)
-        kd = population_fitness(kd_r, kd_h, dec, corner)
-        fit_sum += kd
+        fitness = population_fitness(kd_r, kd_h, dec, corner)
+        fit_sum += fitness
         fit_n += 1
         fit = fit_sum / fit_n
 
@@ -294,14 +292,14 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
         best = int(elite[0])
 
         fl = fit.tolist()
-        print(f"pok {g + 1:>4}/{last_gen} | {time.time() - t_gen:4.1f} s | wynik: max {float(kd.max()):.2f}, "
-              f"srednio {float(kd.mean()):.2f} | K/D srednio: bot {float(kd_h.mean()):.2f}, "
-              f"losowi {float(kd_r.mean()):.2f} | self-play rozstrz. {float(dec.mean()):.2f}, w kacie {float(corner.mean()):.2f} | najlepszy {fl[best]:.2f} "
-              f"(ocen {int(fit_n[best])}) | elity srednio {float(fit[elite].mean()):.2f} | "
-              f"sigma mediana {float(sigma.median()):.4f}", flush=True)
+        print(f"gen {g + 1:>4}/{last_gen} | {time.time() - t_gen:4.1f} s | score: max {float(fitness.max()):.2f}, "
+              f"mean {float(fitness.mean()):.2f} | mean K/D: bot {float(kd_h.mean()):.2f}, "
+              f"random {float(kd_r.mean()):.2f} | self-play finished {float(dec.mean()):.2f}, "
+              f"in corners {float(corner.mean()):.2f} | best {fl[best]:.2f} ({int(fit_n[best])} evals) | "
+              f"elite mean {float(fit[elite].mean()):.2f} | median sigma {float(sigma.median()):.4f}", flush=True)
         if tb:
-            tb.add_scalar("evo/fitness_max", float(kd.max()), g + 1)
-            tb.add_scalar("evo/fitness_mean", float(kd.mean()), g + 1)
+            tb.add_scalar("evo/fitness_max", float(fitness.max()), g + 1)
+            tb.add_scalar("evo/fitness_mean", float(fitness.mean()), g + 1)
             tb.add_scalar("evo/kd_bot_mean", float(kd_h.mean()), g + 1)
             tb.add_scalar("evo/kd_random_mean", float(kd_r.mean()), g + 1)
             tb.add_scalar("evo/selfplay_decisive_mean", float(dec.mean()), g + 1)
@@ -315,7 +313,7 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
         if g + 1 == last_gen:
             break
 
-        # --- nastepne pokolenie: przegrani dostaja wagi losowych elit + mutacja ---
+        # --- next generation: the losers get the weights of random elites + a mutation ---
         parents = elite[torch.randint(0, n_elite, (len(losers),), generator=gen, device=device)]
         child_sigma = sigma[parents] * torch.exp(
             ecfg.sigma_tau * torch.randn(len(losers), generator=gen, device=device))
@@ -328,5 +326,5 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
     writer.update_results(finished=_now())
     if tb:
         tb.close()
-    print(f"\nGotowe w {(time.time() - t0) / 60:.1f} min. Najlepszy wynik: {best_score:.2f} (best_model.pt)")
+    print(f"\nDone in {(time.time() - t0) / 60:.1f} min. Best score: {best_score:.2f} (best_model.pt)")
     print(f"TensorBoard: tensorboard --logdir {Path(log_dir).resolve()}")

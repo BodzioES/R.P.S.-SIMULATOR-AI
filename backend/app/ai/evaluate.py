@@ -1,17 +1,18 @@
-"""Ewaluacja polityk (wszystkie gry naraz, na CPU albo GPU).
+"""Policy evaluation (all games at once, on the CPU or the GPU).
 
-Miara: K/D (przejecia / straty) agentow sterowanych modelem, gdy jedna frakcja gra modelem,
-a dwie pozostale przeciwnikiem. Liczymy ja przeciw dwom przeciwnikom:
-  - losowym:  latwy przeciwnik, dobry model powinien go wyraznie wykorzystywac,
-  - botowi heurystycznemu ("gon ofiare, uciekaj przed bliskim drapieznikiem"): kompetentny
-    przeciwnik. K/D > 1 oznacza, ze model gra lepiej niz ta prosta strategia.
-Wynik laczny (score, combined_score) = K/D vs bot, karany gdy K/D vs losowi < 2 albo gdy w self-play
-konczy sie < 90% gier, albo gdy agenci siedza w katach; po nim wybierany jest best_model.
-Gracz identyczny z przeciwnikiem ma K/D ~ 1.0 (gra jest symetryczna).
+Metric: K/D (conversions / losses) of the model-controlled agents when one faction plays the model
+and the other two play an opponent. It is measured against two opponents:
+  - random players: an easy opponent, a good model should clearly exploit it,
+  - the heuristic bot ("chase the prey, flee from a close predator"): a competent opponent.
+    K/D > 1 means the model plays better than this simple strategy.
+A player identical to its opponent has K/D ~ 1.0 (the game is symmetric).
 
-Uwaga: koncowy udzial frakcji NIE jest dobra miara umiejetnosci. W RPS frakcja, ktora
-za szybko wytepi swoja ofiare, zostaje bez nikogo, kto trzymalby w szachu jej drapieznika,
-i zwykle przegrywa cala gre (paradoks RPS). Udzial jest logowany tylko informacyjnie.
+combined_score() picks best_model: K/D vs the bot, penalized when K/D vs random drops below 2,
+when fewer than 90% of self-play games end, or when agents camp in the corners.
+
+Note: the final faction share is NOT a good measure of skill. In RPS a faction that wipes out its
+prey too fast is left with nobody to keep its predator in check and usually loses the whole game
+(the RPS paradox). The share is logged for information only.
 """
 
 import torch
@@ -21,36 +22,36 @@ from ..env.core import RPSBatch
 from .bots import HeuristicPolicy
 from .policies import RandomPolicy
 
-CORNER_DIST = 2.0  # agent jest 'w kacie', gdy jest blizej niz tyle od dwoch scian naraz
+CORNER_DIST = 2.0  # an agent is "in a corner" when it is closer than this to two walls at once
 
 
 @torch.no_grad()
 def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_faction, device="cpu", seed=0):
-    """Rozgrywa G = len(model_faction) gier naraz, kazda do pierwszego konca.
+    """Plays G = len(model_faction) games at once, each until it first ends.
 
-    model_faction (G,): ktora frakcja w grze g gra modelem (-1 = wszystkie, self-play).
-    Pozostale frakcje gra opponent_act. Zwraca slownik tensorow per gra.
+    model_faction (G,): which faction plays the model in game g (-1 = all of them, self-play).
+    The remaining factions are played by opponent_act. Returns a dict of per-game tensors.
     """
     model_faction = torch.as_tensor(model_faction, device=device)
     G, N = len(model_faction), env_cfg.num_agents
     env = RPSBatch(env_cfg, reward_cfg, n_games=G, device=device, seed=seed)
     active = torch.ones(G, dtype=torch.bool, device=device)
-    kills = torch.zeros(G, 2, device=device)   # [model, przeciwnik]
+    kills = torch.zeros(G, 2, device=device)   # [model, opponent]
     deaths = torch.zeros(G, 2, device=device)
     length = torch.zeros(G, dtype=torch.long, device=device)
     winner = torch.full((G,), -1, dtype=torch.long, device=device)
     final = torch.zeros(G, 3, dtype=torch.long, device=device)
     conversions = torch.zeros(G, dtype=torch.long, device=device)
-    corner_steps = torch.zeros(G, device=device)  # kroki agentow modelu spedzone w kacie
+    corner_steps = torch.zeros(G, device=device)  # model-agent steps spent in a corner
     model_steps = torch.zeros(G, device=device)
 
     max_steps = env_cfg.episode_length if env_cfg.episode_length > 0 else 1000
-    for _ in range(max_steps):  # stala liczba krokow -> zero synchronizacji z GPU w petli
+    for _ in range(max_steps):  # fixed number of steps -> no GPU synchronization inside the loop
         obs = env.observe()
         is_model = (model_faction[:, None] < 0) | (env.types == model_faction[:, None])  # (G, N)
         flat = obs.reshape(G * N, -1)
         own = act(flat).reshape(G, N, 2)
-        other = own if opponent_act is act else opponent_act(flat).reshape(G, N, 2)  # self-play: raz
+        other = own if opponent_act is act else opponent_act(flat).reshape(G, N, 2)  # self-play: once
         actions = torch.where(is_model[..., None], own, other)
         _, term, trunc, info = env.step(actions)
         a = active[:, None]
@@ -66,9 +67,8 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
         final = torch.where(ended[:, None], info["populations"], final)
         conversions = torch.where(ended, env.total_conversions, conversions)
         active &= ~ended
-    return {"kills": kills, "deaths": deaths, "length": length, "winner": winner,
-            "final": final, "conversions": conversions, "model_faction": model_faction,
-            "corner_steps": corner_steps, "model_steps": model_steps}
+    return {"kills": kills, "deaths": deaths, "length": length, "winner": winner, "final": final,
+            "conversions": conversions, "corner_steps": corner_steps, "model_steps": model_steps}
 
 
 def evaluate_vs(act, opponent_act, env_cfg, reward_cfg, games_per_type=64, device="cpu", seed=10_000):
@@ -94,21 +94,21 @@ def evaluate_vs_heuristic(act, env_cfg, reward_cfg, games_per_type=64, device="c
     return evaluate_vs(act, bot, env_cfg, reward_cfg, games_per_type, device, seed)
 
 
-RANDOM_KD_FLOOR = 2.0   # ponizej tego K/D vs losowi model jest karany proporcjonalnie
-DECISIVE_TARGET = 0.9   # ponizej tego odsetka rozstrzygnietych gier w self-play model jest karany
-CORNER_MAX = 0.2        # powyzej tego udzialu czasu w kacie (self-play) model jest karany; bot: ~0.14
+RANDOM_KD_FLOOR = 2.0   # below this K/D vs random the score is reduced proportionally
+DECISIVE_TARGET = 0.9   # below this share of finished self-play games the score is reduced
+CORNER_MAX = 0.2        # above this share of time in corners (self-play) the score is reduced; bot: ~0.14
 
 
 def combined_score(kd_random: float, kd_heuristic: float, decisive_rate: float = 1.0,
                    corner_share: float = 0.0) -> float:
-    """Wynik do wyboru best_model: liczy sie K/D vs bot.
+    """Score used to pick best_model: what counts is K/D vs the bot.
 
-    K/D vs losowi jest tylko progiem (RANDOM_KD_FLOOR) - powyzej niego nie daje
-    nic wiecej, wiec model nie moze "nadrobic" slabej gry z botem bijac losowych.
-    decisive_rate (self-play) tez jest progiem: rps-evo-1 mial K/D vs bot ~4, ale gral tak
-    defensywnie, ze miedzy soba gry konczyly sie tylko w 20% (frakcje krazyly w nieskonczonosc).
-    corner_share (self-play): rps-evo-2 spedzal 51% czasu w katach (bot 14%) i 91% gier konczyl
-    w tej samej cwiartce planszy. Powyzej CORNER_MAX wynik maleje proporcjonalnie (CORNER_MAX / udzial).
+    K/D vs random is only a floor (RANDOM_KD_FLOOR): above it gives nothing more, so a model cannot
+    "make up" for weak play against the bot by farming random players.
+    decisive_rate (self-play) is a floor too: rps-evo-1 had K/D ~4 vs the bot but played so
+    defensively that only 20% of its self-play games ended (factions circled forever).
+    corner_share (self-play): rps-evo-2 spent 51% of the time in corners (the bot: 14%) and ended 91%
+    of its games in the same quadrant. Above CORNER_MAX the score shrinks as CORNER_MAX / share.
     """
     kd_r, kd_h = max(kd_random, 0.0), max(kd_heuristic, 0.0)
     return (kd_h * min(1.0, kd_r / RANDOM_KD_FLOOR) * min(1.0, max(decisive_rate, 0.0) / DECISIVE_TARGET)

@@ -20,7 +20,7 @@ def _random_state(seed):
 
 @pytest.mark.parametrize("g", TRANSFORMS)
 def test_transform_obs_matches_transformed_board(g):
-    """Obserwacja na obroconej/odbitej planszy == transform_obs(obserwacja na oryginalnej)."""
+    """Observation on the rotated/reflected board == transform_obs(observation on the original)."""
     pos, types = _random_state(0)
     env = RPSBatch(SMALL, RewardConfig(), n_games=1, seed=0)
     env.set_state(pos, types, steps=7)
@@ -55,5 +55,5 @@ def test_population_symmetric_act_matches_model(tmp_path):
     for i in range(3):
         assert torch.allclose(out[i], pop.to_model(base, i).act(obs.view(3, 4, -1)[i]), atol=1e-5)
 
-    base.save(tmp_path / "m.pt")  # flaga symmetric przezywa zapis, stare pliki (bez flagi) -> False
+    base.save(tmp_path / "m.pt")  # the symmetric flag survives saving; old files (no flag) -> False
     assert ActorCritic.load(tmp_path / "m.pt").symmetric

@@ -20,7 +20,7 @@ def test_population_forward_matches_actor_and_mutation_changes_only_children():
     gen = torch.Generator().manual_seed(0)
     pop.copy_and_mutate(torch.tensor([1, 2]), torch.tensor([0, 0]), torch.tensor([0.1, 0.1]), gen)
     out = pop.forward(obs)
-    assert torch.allclose(out[0], base.actor(obs[0]), atol=1e-5)  # rodzic bez zmian
+    assert torch.allclose(out[0], base.actor(obs[0]), atol=1e-5)  # parent unchanged
     assert not torch.allclose(out[1], out[0]) and not torch.allclose(out[1], out[2])
     assert torch.allclose(pop.to_model(base, 1).actor(obs[1]), out[1], atol=1e-5)
 
@@ -51,5 +51,5 @@ def test_population_fitness_matches_combined_score():
     corner = torch.tensor([0.1, 0.14, 0.3, 0.0, 0.35])
     expected = [combined_score(*x) for x in zip(kd_r.tolist(), kd_h.tolist(), dec.tolist(), corner.tolist())]
     assert torch.allclose(population_fitness(kd_r, kd_h, dec, corner), torch.tensor(expected))
-    assert combined_score(11.4, 4.16, 0.2) < combined_score(5.0, 1.12, 1.0)  # rps-evo-1 przegrywa z imitacja
-    assert combined_score(11.0, 3.88, 0.95, 0.51) == pytest.approx(3.88 * 0.2 / 0.51)  # rps-evo-2: kara za katy
+    assert combined_score(11.4, 4.16, 0.2) < combined_score(5.0, 1.12, 1.0)  # rps-evo-1 loses to the imitated model
+    assert combined_score(11.0, 3.88, 0.95, 0.51) == pytest.approx(3.88 * 0.2 / 0.51)  # rps-evo-2: corner penalty

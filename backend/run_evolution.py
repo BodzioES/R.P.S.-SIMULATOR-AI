@@ -1,10 +1,10 @@
-"""Trening ewolucyjny modelu RPS (populacja sieci, bez PPO) - patrz app/ai/evolve.py.
+"""Evolutionary training of the RPS model (a population of networks, no PPO) - see app/ai/evolve.py.
 
-Przyklady (z katalogu backend/, z aktywnym .venv):
-  python run_evolution.py --name rps-evo-1                          # imitacja bota + 100 pokolen
-  python run_evolution.py --name rps-evo-1 --init-from rps-2.6      # start z best_model.pt innego runu
-  python run_evolution.py --name rps-evo-1 --resume --generations 50   # kolejne pokolenia
-Postep:  tensorboard --logdir runs
+Examples (from backend/, with the .venv active):
+  python run_evolution.py --name rps-evo-1                          # imitate the bot + 100 generations
+  python run_evolution.py --name rps-evo-4 --init-from rps-2.6      # start from another run's best_model.pt
+  python run_evolution.py --name rps-evo-4 --resume --generations 50   # more generations
+Progress:  tensorboard --logdir runs
 """
 import argparse
 import sys
@@ -18,19 +18,19 @@ from app.config import EnvConfig, RewardConfig  # noqa: E402
 
 def main():
     d = EvolutionConfig()
-    p = argparse.ArgumentParser(description="RPS Simulator AI - trening ewolucyjny na GPU")
-    p.add_argument("--name", required=True, help="nazwa runu -> checkpoints/<name>/")
-    p.add_argument("--resume", action="store_true", help="kontynuuj istniejacy run (population.pt)")
-    p.add_argument("--generations", type=int, default=d.generations, help="liczba pokolen (przy --resume: dodatkowych)")
-    p.add_argument("--population", type=int, default=d.population, help="liczba sieci w populacji")
-    p.add_argument("--games", type=int, default=d.games_per_member, help="gier na osobnika w pokoleniu")
-    p.add_argument("--elite-frac", type=float, default=d.elite_frac, help="ulamek najlepszych, ktorzy przezywaja")
-    p.add_argument("--sigma", type=float, default=d.sigma_init, help="poczatkowa sila mutacji wag")
-    p.add_argument("--sigma-min", type=float, default=d.sigma_min, help="dolna granica sily mutacji")
+    p = argparse.ArgumentParser(description="RPS Simulator AI - evolutionary training on the GPU")
+    p.add_argument("--name", required=True, help="run name -> checkpoints/<name>/")
+    p.add_argument("--resume", action="store_true", help="continue an existing run (population.pt)")
+    p.add_argument("--generations", type=int, default=d.generations, help="number of generations (with --resume: additional)")
+    p.add_argument("--population", type=int, default=d.population, help="number of networks in the population")
+    p.add_argument("--games", type=int, default=d.games_per_member, help="games per member and generation")
+    p.add_argument("--elite-frac", type=float, default=d.elite_frac, help="share of the best that survive")
+    p.add_argument("--sigma", type=float, default=d.sigma_init, help="initial weight mutation strength")
+    p.add_argument("--sigma-min", type=float, default=d.sigma_min, help="lower bound of the mutation strength")
     p.add_argument("--no-symmetric", action="store_true",
-                   help="bez usredniania ruchu po obrotach/odbiciach planszy (jak rps-evo-1..3)")
-    p.add_argument("--eval-every", type=int, default=d.eval_every, help="pokolen miedzy pelnymi ewaluacjami")
-    p.add_argument("--init-from", default=d.init_from, help="start z best_model.pt podanego runu (bez imitacji)")
+                   help="do not average the move over board rotations/reflections (as in rps-evo-1..3)")
+    p.add_argument("--eval-every", type=int, default=d.eval_every, help="generations between full evaluations")
+    p.add_argument("--init-from", default=d.init_from, help="start from best_model.pt of the given run (no imitation)")
     p.add_argument("--imitation-steps", type=int, default=d.imitation_steps)
     p.add_argument("--device", default=d.device, choices=["auto", "cuda", "cpu"])
     p.add_argument("--seed", type=int, default=d.seed)

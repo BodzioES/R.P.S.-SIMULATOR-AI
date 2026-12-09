@@ -1,26 +1,26 @@
-"""Trening PPO w calosci na GPU (wspolna siec dla wszystkich agentow).
+"""PPO training entirely on the GPU (one network shared by all agents).
 
-Petla jednej iteracji:
-  1. rollout: n_steps krokow w n_games grach naraz. Kazdy agent to jedna probka,
-     wiec iteracja daje n_steps * n_games * N probek. Symulacja, siec i bufory sa na GPU,
-     nic nie wraca na CPU (poza statystykami raz na iteracje).
-  2. GAE: przewagi (o ile akcja byla lepsza od oczekiwan krytyka), liczone wstecz po czasie.
-  3. aktualizacja: n_epochs przejsc po probkach w n_minibatches porcjach,
-     PPO-clip (polityka nie zmienia sie zbyt mocno naraz) + strata krytyka + entropia.
+One iteration:
+  1. rollout: n_steps steps in n_games games at once. Every agent is one sample, so an iteration
+     gives n_steps * n_games * N samples. Simulation, network and buffers live on the GPU; nothing
+     goes back to the CPU (except statistics once per iteration).
+  2. GAE: advantages (how much better an action was than the critic expected), computed backwards in time.
+  3. update: n_epochs passes over the samples in n_minibatches chunks,
+     PPO-clip (the policy does not change too much at once) + critic loss + entropy.
 
-Jednostki:  krok gry = jedna klatka jednej gry;  probka = jeden agent w jednym kroku gry.
+Units:  game step = one frame of one game;  sample = one agent in one game step.
 
-Mieszani przeciwnicy (opponent_mix): czesc gier to self-play (wszyscy graja siecia), a w reszcie
-jedna losowa frakcja gra siecia, a dwie pozostale botem (losowym albo heurystycznym). Siec uczy sie
-tylko z ruchow agentow, ktorymi sama sterowala. Sam self-play dryfowal: model dopasowywal sie do
-wlasnych kopii i gral coraz gorzej przeciw komukolwiek innemu.
+Mixed opponents (opponent_mix): some games are self-play (everyone plays the network); in the rest
+one random faction plays the network and the other two a bot (random or heuristic). The network only
+learns from the moves of agents it controlled. Pure self-play drifted: the model adapted to its own
+copies and played worse and worse against anyone else.
 
-Start od nasladowania bota (imitation_steps): zanim ruszy PPO, aktor uczy sie kopiowac bota
-heurystycznego (app/ai/imitation.py). Potem przez critic_warmup_iters iteracji uczy sie tylko krytyk,
-zeby swiezy krytyk nie popsul dobrego aktora losowymi przewagami. Dalej zwykle PPO.
+Start from imitating the bot (imitation_steps): before PPO starts, the actor learns to copy the
+heuristic bot (app/ai/imitation.py). Then for critic_warmup_iters iterations only the critic learns,
+so that a fresh critic does not spoil a good actor with random advantages. Then plain PPO.
 
-Koniec czasu (episode_length) jest traktowany jak zwykly koniec epizodu: agent widzi w obserwacji
-ile czasu zostalo, wiec limit czasu jest czescia gry, a nie sztucznym ucieciem.
+The time limit (episode_length) is treated as a regular episode end: the agent sees in its
+observation how much time is left, so the limit is part of the game, not an artificial cut-off.
 """
 import json
 import math
@@ -42,41 +42,41 @@ from .policies import RandomPolicy
 
 @dataclass
 class TrainConfig:
-    total_steps: int = 32_000_000      # kroki gry lacznie (32 mln * 30 agentow ~ 1 mld probek, ~25 min)
-    # Mniejsze iteracje = wiecej aktualizacji sieci na te sama liczbe probek. Przy 2048 grach
-    # x 32 krokach siec robila tylko 40 krokow uczenia na 2 mln probek i prawie sie nie zmieniala
-    # (approx_kl ~0.003, std stalo w miejscu).
-    n_games: int = 1024                # gry liczone naraz na GPU
-    n_steps: int = 16                  # dlugosc rolloutu -> 16 * 1024 * 30 = 491 520 probek / iteracje
-    n_minibatches: int = 8             # ~40-60k probek w minibatchu (tylko ruchy sieci)
+    total_steps: int = 32_000_000      # total game steps (32M * 30 agents ~ 1B samples, ~25 min)
+    # Smaller iterations = more network updates for the same number of samples. With 2048 games
+    # x 32 steps the network made only 40 updates per 2M samples and barely changed
+    # (approx_kl ~0.003, std did not move).
+    n_games: int = 1024                # games simulated at once on the GPU
+    n_steps: int = 16                  # rollout length -> 16 * 1024 * 30 = 491,520 samples / iteration
+    n_minibatches: int = 8             # ~40-60k samples per minibatch (network moves only)
     n_epochs: int = 5
-    # Po imitacji PPO tylko dostraja dobra strategie, wiec male kroki. Przy 5e-4 polityka odplywala
-    # od bota w ~100 iteracjach (approx_kl ~0.01 na iteracje). Trening od zera: --lr 5e-4.
+    # After imitation PPO only fine-tunes a good strategy, so small steps. With 5e-4 the policy drifted
+    # away from the bot within ~100 iterations (approx_kl ~0.01 per iteration). From scratch: --lr 5e-4.
     learning_rate: float = 1e-4
-    lr_final_frac: float = 0.1         # lr maleje liniowo do 10% wartosci poczatkowej
+    lr_final_frac: float = 0.1         # lr decays linearly to 10% of the initial value
     ent_coef: float = 0.005
     clip_range: float = 0.2
     gae_lambda: float = 0.95
-    target_kl: float = 0.03            # przerwij epoki, gdy polityka zmienia sie za mocno
+    target_kl: float = 0.03            # stop the epochs when the policy changes too much
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
-    log_std_init: float = -0.5         # poczatkowy szum akcji: std ~0.6
-    # self-play, losowi, bot. Przy 50% self-play model po imitacji uczyl sie bic wlasne kopie
-    # i w ~100 iteracji spadal z K/D vs bot 1.14 do 0.66.
+    log_std_init: float = -0.5         # initial action noise: std ~0.6
+    # self-play, random, bot. With 50% self-play the imitated model learned to beat its own copies
+    # and within ~100 iterations fell from K/D vs bot 1.14 to 0.66.
     opponent_mix: list = field(default_factory=lambda: [0.2, 0.2, 0.6])
-    imitation_steps: int = 3000        # start od nasladowania bota (0 = start od zera)
+    imitation_steps: int = 3000        # start by imitating the bot (0 = from scratch)
     imitation_lr: float = 1e-3
-    critic_warmup_iters: int = 20      # po imitacji: najpierw sam krytyk, aktor czeka
-    # "smycz" do bota (kickstarting): kara za odchodzenie od ruchu bota, wygaszana liniowo do 0
-    # w pierwszych kickstart_decay_frac treningu. Model zmienia strategie tylko, gdy nagroda
-    # wyraznie na tym zyskuje, a nie przypadkiem w pierwszych iteracjach PPO.
+    critic_warmup_iters: int = 20      # after imitation: the critic learns first, the actor waits
+    # "leash" to the bot (kickstarting): a penalty for deviating from the bot's move, decayed linearly
+    # to 0 over the first kickstart_decay_frac of training. The model changes its strategy only when
+    # the reward clearly gains from it, not by accident in the first PPO iterations.
     kickstart_coef: float = 1.0
     kickstart_decay_frac: float = 0.5
     hidden: list = field(default_factory=lambda: [256, 256])
-    eval_every_steps: int = 2_000_000  # kroki gry miedzy ewaluacjami
+    eval_every_steps: int = 2_000_000  # game steps between evaluations
     eval_games_per_type: int = 64
     log_every_iters: int = 20
-    amp: bool = True                   # bf16 na rdzeniach tensorowych (tylko GPU), ~1.7x szybciej
+    amp: bool = True                   # bf16 on tensor cores (GPU only), ~1.7x faster
     device: str = "auto"
     seed: int = 42
 
@@ -86,18 +86,18 @@ class TrainConfig:
 
 
 def agent_life_ended(game_done, converted):
-    """(G, N): gdzie konczy sie 'zycie' agenta z punktu widzenia uczenia.
+    """(G, N): where an agent's 'life' ends from the learning point of view.
 
-    Koniec gry konczy zycie wszystkich. Bycie przejetym konczy zycie tego agenta: dalej gra
-    juz w innej druzynie, a jego przyszle zdobycze nie moga zrownowazyc kary -1 za przejecie.
-    Inaczej siec uczy sie, ze dac sie zjesc jest prawie darmowe (bo zaraz dolacza do
-    silniejszych) i nie uczy sie uciekac przed drapieznikiem.
+    The end of the game ends everyone's life. Being converted ends that agent's life: it keeps
+    playing for another team, and its future gains must not offset the -1 penalty for the conversion.
+    Otherwise the network learns that being eaten is almost free (it joins the stronger side right
+    away) and never learns to flee from predators.
     """
     return game_done[:, None] | converted
 
 
 def compute_gae(rew, val, done, next_val, gamma, lam):
-    """Generalized Advantage Estimation. Tensory (T, E); done[t] = 1, gdy krok t konczy zycie."""
+    """Generalized Advantage Estimation. Tensors (T, E); done[t] = 1 when step t ends a life."""
     adv = torch.zeros_like(rew)
     last = torch.zeros_like(next_val)
     for t in reversed(range(rew.shape[0])):
@@ -110,7 +110,7 @@ def compute_gae(rew, val, done, next_val, gamma, lam):
 
 
 def kickstart_weight(it: int, n_iters: int, coef: float, decay_frac: float) -> float:
-    """Waga kary za odchodzenie od bota w iteracji `it`: coef na starcie, liniowo do 0."""
+    """Weight of the deviation-from-bot penalty at iteration `it`: coef at the start, linearly to 0."""
     if coef <= 0 or decay_frac <= 0:
         return 0.0
     return coef * max(0.0, 1.0 - it / (decay_frac * n_iters))
@@ -121,7 +121,7 @@ def _now():
 
 
 class RunWriter:
-    """Trzyma config.json aktualny przez caly trening (przerwany run tez da sie odpalic)."""
+    """Keeps config.json up to date during training (an interrupted run can still be played)."""
 
     def __init__(self, run_dir: Path, data: dict):
         self.path = run_dir / "config.json"
@@ -139,7 +139,7 @@ class RunWriter:
 def _tensorboard(log_dir, run_name):
     try:
         from torch.utils.tensorboard import SummaryWriter
-    except ImportError:  # tensorboard jest opcjonalny (np. w CI)
+    except ImportError:  # tensorboard is optional (e.g. in CI)
         return None
     return SummaryWriter(str(Path(log_dir) / run_name))
 
@@ -150,13 +150,13 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
     run_dir = Path(checkpoints_dir) / run_name
     if resume:
         data = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
-        env_cfg = EnvConfig.from_dict(data["env"])         # przy wznowieniu zawsze warunki z checkpointu
+        env_cfg = EnvConfig.from_dict(data["env"])         # on resume, always the checkpoint's conditions
         reward_cfg = RewardConfig.from_dict(data["reward"])
         tcfg.hidden = data["training"]["hidden"]
     elif run_dir.exists() and any(run_dir.iterdir()):
-        raise FileExistsError(f"{run_dir} juz istnieje. Podaj inna nazwe (--name) albo --resume.")
+        raise FileExistsError(f"{run_dir} already exists. Pick another --name or use --resume.")
     if env_cfg.episode_length <= 0:
-        raise ValueError("Do treningu potrzebny jest skonczony episode_length.")
+        raise ValueError("Training needs a finite episode_length.")
 
     device = torch.device("cuda" if tcfg.device == "auto" and torch.cuda.is_available()
                           else ("cpu" if tcfg.device == "auto" else tcfg.device))
@@ -165,7 +165,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
         torch.backends.cuda.matmul.allow_tf32 = True
 
     G, N, T, D = tcfg.n_games, env_cfg.num_agents, tcfg.n_steps, env_cfg.obs_dim
-    E = G * N                                   # liczba agentow liczonych naraz
+    E = G * N                                   # number of agents simulated at once
     batch = T * E
     n_iters = max(1, math.ceil(tcfg.total_steps / tcfg.steps_per_iter))
     gamma, lam = reward_cfg.gamma, tcfg.gae_lambda
@@ -202,16 +202,16 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
 
     env = RPSBatch(env_cfg, reward_cfg, n_games=G, device=device, seed=tcfg.seed, auto_reset=True)
 
-    # bufory rolloutu (na GPU)
+    # rollout buffers (on the GPU)
     buf_obs = torch.zeros(T, E, D, device=device)
     buf_act = torch.zeros(T, E, 2, device=device)
     buf_logp = torch.zeros(T, E, device=device)
     buf_val = torch.zeros(T, E, device=device)
     buf_rew = torch.zeros(T, E, device=device)
     buf_done = torch.zeros(T, E, device=device)
-    buf_learn = torch.zeros(T, E, dtype=torch.bool, device=device)  # czy agentem sterowala siec
+    buf_learn = torch.zeros(T, E, dtype=torch.bool, device=device)  # whether the network controlled the agent
 
-    # przeciwnicy: tryb gry (0 = self-play, 1 = losowi, 2 = bot) i frakcja sieci, losowane przy starcie gry
+    # opponents: game mode (0 = self-play, 1 = random, 2 = bot) and the network's faction, drawn when a game starts
     mix_cdf = torch.tensor(tcfg.opponent_mix, device=device, dtype=torch.float32).cumsum(0)
     mix_cdf = mix_cdf / mix_cdf[-1]
     opp_gen = torch.Generator(device=device)
@@ -226,23 +226,23 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
 
     game_mode, game_faction = sample_opponents()
 
-    # statystyki zbierane na GPU (odczyt raz na log, bez spowalniania petli)
+    # statistics accumulated on the GPU (read once per log line, without slowing the loop)
     ep_ret = torch.zeros(E, device=device)
-    life_ret = torch.zeros(E, device=device)  # nagroda w biezacym zyciu agenta (to optymalizuje PPO)
-    # suma zwrotow, agentow, gier, rozstrzygnietych, dlugosci, przejec, suma zwrotow zyc, zakonczonych zyc
+    life_ret = torch.zeros(E, device=device)  # reward in the agent's current life (what PPO optimizes)
+    # sum of returns, agents, games, finished games, lengths, conversions, sum of life returns, ended lives
     stats = torch.zeros(8, device=device)
 
     print(f"Run: {run_dir.resolve()}")
-    print(f"Urzadzenie: {device}" + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
-    print(f"Plansza {env_cfg.board_size:g}x{env_cfg.board_size:g}, {N} agentow/gre, {G} gier naraz "
-          f"= {E:,} agentow liczonych rownolegle")
-    print(f"Trening: {n_iters:,} iteracji x {batch:,} probek = {n_iters * tcfg.steps_per_iter:,} krokow gry "
-          f"({n_iters * batch:,} probek)\n")
+    print(f"Device: {device}" + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
+    print(f"Board {env_cfg.board_size:g}x{env_cfg.board_size:g}, {N} agents/game, {G} games at once "
+          f"= {E:,} agents in parallel")
+    print(f"Training: {n_iters:,} iterations x {batch:,} samples = {n_iters * tcfg.steps_per_iter:,} game steps "
+          f"({n_iters * batch:,} samples)\n")
 
     def evaluate():
         nonlocal best_score
         model.eval()
-        act = lambda obs: model.act(obs, deterministic=True)  # noqa: E731 - demo gra deterministycznie
+        act = lambda obs: model.act(obs, deterministic=True)  # noqa: E731 - the demo plays deterministically
         n = tcfg.eval_games_per_type
         vs_r = evaluate_vs_random(act, env_cfg, reward_cfg, n, device)
         vs_h = evaluate_vs_heuristic(act, env_cfg, reward_cfg, n, device)
@@ -266,16 +266,16 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
             for prefix, res in (("vs_random", vs_r), ("vs_heuristic", vs_h), ("self_play", sp)):
                 for k, v in res.items():
                     tb.add_scalar(f"eval/{prefix}_{k}", v, game_steps)
-        print(f"[eval] {game_steps:>13,} krokow gry | K/D vs losowi {vs_r['kd']:.2f} | K/D vs bot {vs_h['kd']:.2f} "
-              f"(cel > 1.0) | wynik {score:.2f} | self-play: rozstrzygniete {sp['decisive_rate']:.2f}, "
-              f"dlugosc {sp['mean_length']:.0f}{'  <- nowy najlepszy' if improved else ''}", flush=True)
+        print(f"[eval] {game_steps:>13,} game steps | K/D vs random {vs_r['kd']:.2f} | K/D vs bot {vs_h['kd']:.2f} "
+              f"(target > 1.0) | score {score:.2f} | self-play: finished {sp['decisive_rate']:.2f}, "
+              f"length {sp['mean_length']:.0f}{'  <- new best' if improved else ''}", flush=True)
 
     if not resume and tcfg.imitation_steps > 0:
-        print(f"Imitacja bota: {tcfg.imitation_steps} krokow uczenia nadzorowanego...")
+        print(f"Imitating the bot: {tcfg.imitation_steps} supervised steps...")
         history = pretrain_from_bot(model, env_cfg, reward_cfg, device, tcfg.imitation_steps,
                                     n_games=G, lr=tcfg.imitation_lr, seed=tcfg.seed + 3, autocast=autocast)
         writer.update_results(imitation={"steps": tcfg.imitation_steps, "loss": history})
-        evaluate()  # punkt startowy: model po imitacji (zwykle ~ poziom bota) staje sie pierwszym best_model
+        evaluate()  # starting point: the imitated model (usually ~ bot level) becomes the first best_model
         print()
     warmup_iters = tcfg.critic_warmup_iters if not resume and tcfg.imitation_steps > 0 else 0
 
@@ -324,7 +324,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                 ])
                 ep_ret *= ~done_e
                 life_ret *= buf_done[t] == 0
-                new_mode, new_faction = sample_opponents()  # nowe gry dostaja nowych przeciwnikow
+                new_mode, new_faction = sample_opponents()  # new games get new opponents
                 game_mode = torch.where(done, new_mode, game_mode)
                 game_faction = torch.where(done, new_faction, game_faction)
 
@@ -334,20 +334,20 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
             adv = compute_gae(buf_rew, buf_val, buf_done, next_val, gamma, lam)
             ret = adv + buf_val
 
-        # ---- 3. aktualizacja PPO ----
+        # ---- 3. PPO update ----
         b_obs, b_act, b_logp = buf_obs.reshape(batch, D), buf_act.reshape(batch, 2), buf_logp.reshape(batch)
         b_adv, b_ret = adv.reshape(batch), ret.reshape(batch)
-        valid = buf_learn.reshape(batch).nonzero().squeeze(1)  # tylko ruchy wykonane przez siec
+        valid = buf_learn.reshape(batch).nonzero().squeeze(1)  # only moves made by the network
         with torch.no_grad():
-            # explained variance: ile zmiennosci zwrotow tlumaczy krytyk (1 = idealnie, <=0 = nic)
+            # explained variance: how much of the return variance the critic explains (1 = all, <=0 = none)
             v_ret, v_val = b_ret[valid], buf_val.reshape(batch)[valid]
             explained_var = 1 - (v_ret - v_val).var() / v_ret.var().clamp(min=1e-8)
         mb_size = max(1, len(valid) // tcfg.n_minibatches)
         kl_sum = torch.zeros((), device=device)
-        losses = torch.zeros(5, device=device)  # pg, value, entropia, clipfrac, odleglosc od bota
+        losses = torch.zeros(5, device=device)  # pg, value, entropy, clipfrac, distance from bot
         ks_w = kickstart_weight(it, n_iters, tcfg.kickstart_coef, tcfg.kickstart_decay_frac)
         n_mb = 0
-        for epoch in range(tcfg.n_epochs):
+        for _ in range(tcfg.n_epochs):
             perm = valid[torch.randperm(len(valid), device=device)]
             kl_epoch = torch.zeros((), device=device)
             for start in range(0, mb_size * tcfg.n_minibatches, mb_size):
@@ -365,7 +365,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                 entropy = dist.entropy().sum(-1).mean()
                 bot_gap = (dist.mean - heuristic_bot.act(b_obs[idx])).pow(2).sum(-1).mean()
                 if it < warmup_iters:
-                    loss = tcfg.vf_coef * v_loss  # rozgrzewka: aktor (po imitacji) czeka na krytyka
+                    loss = tcfg.vf_coef * v_loss  # warm-up: the (imitated) actor waits for the critic
                 else:
                     loss = pg_loss + tcfg.vf_coef * v_loss - tcfg.ent_coef * entropy + ks_w * bot_gap
 
@@ -382,10 +382,10 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
                                            ((ratio - 1).abs() > tcfg.clip_range).float().mean(), bot_gap])
                 n_mb += 1
             if tcfg.target_kl and float(kl_epoch) / tcfg.n_minibatches > tcfg.target_kl:
-                break  # jedna synchronizacja na epoke
+                break  # one synchronization per epoch
         game_steps += tcfg.steps_per_iter
 
-        # ---- logi ----
+        # ---- logs ----
         if (it + 1) % tcfg.log_every_iters == 0 or it == n_iters - 1:
             s = stats.tolist()
             l = (losses / n_mb).tolist()
@@ -409,12 +409,12 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
             if tb:
                 for k, v in row.items():
                     tb.add_scalar(k, v, game_steps)
-            print(f"it {it + 1:>5}/{n_iters} | {game_steps:>13,} krokow gry | {sps * N / 1e6:5.1f} mln probek/s | "
-                  f"nagroda/agent {row['rollout/ep_rew_mean']:7.2f} | nagroda/zycie {row['rollout/life_rew_mean']:6.2f} "
-                  f"| rozstrzygniete {row['game/decisive_rate']:.2f} "
-                  f"| dlugosc {row['game/mean_length']:5.0f} | kl {row['train/approx_kl']:.4f} "
-                  f"| std {row['train/action_std']:.2f} | krytyk: ev {row['train/explained_variance']:+.2f}, "
-                  f"loss {row['train/value_loss']:.3f} | od bota {l[4]:.3f} (waga {ks_w:.2f})", flush=True)
+            print(f"it {it + 1:>5}/{n_iters} | {game_steps:>13,} game steps | {sps * N / 1e6:5.1f}M samples/s | "
+                  f"reward/agent {row['rollout/ep_rew_mean']:7.2f} | reward/life {row['rollout/life_rew_mean']:6.2f} "
+                  f"| finished {row['game/decisive_rate']:.2f} "
+                  f"| length {row['game/mean_length']:5.0f} | kl {row['train/approx_kl']:.4f} "
+                  f"| std {row['train/action_std']:.2f} | critic: ev {row['train/explained_variance']:+.2f}, "
+                  f"loss {row['train/value_loss']:.3f} | bot gap {l[4]:.3f} (weight {ks_w:.2f})", flush=True)
             stats.zero_()
 
         if game_steps >= next_eval:
@@ -423,12 +423,12 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
             evaluated_at = game_steps
 
     if evaluated_at != game_steps:
-        evaluate()  # koncowa ewaluacja + zapis model.pt / train_state.pt
+        evaluate()  # final evaluation + save model.pt / train_state.pt
     writer.update_results(finished=_now())
     if tb:
         tb.close()
     mins = (time.time() - t0) / 60
-    print(f"\nGotowe w {mins:.1f} min. Checkpoint: {run_dir.resolve()}")
-    print(f"Najlepszy wynik: {best_score:.2f} (best_model.pt, uzywany przez demo)")
+    print(f"\nDone in {mins:.1f} min. Checkpoint: {run_dir.resolve()}")
+    print(f"Best score: {best_score:.2f} (best_model.pt, played by the demo)")
     print(f"TensorBoard: tensorboard --logdir {Path(log_dir).resolve()}")
     return model

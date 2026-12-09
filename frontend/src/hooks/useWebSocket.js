@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
-// Kazde polaczenie = osobna sesja symulacji na serwerze.
-// Komendy (start/stop/reset) ida tym samym WebSocketem.
+// Every connection = a separate simulation session on the server.
+// Commands (start/stop/reset) go over the same WebSocket.
 export function useWebSocket(url) {
   const [latest, setLatest] = useState(null);
   const [hello, setHello] = useState(null);
@@ -27,7 +27,7 @@ export function useWebSocket(url) {
       ws.onclose = () => {
         setConnected(false);
         if (!stopped) {
-          // ponowne polaczenie z rosnacym odstepem (max 10 s)
+          // reconnect with a growing delay (max 10 s)
           timer = setTimeout(connect, Math.min(10000, 500 * 2 ** retry++));
         }
       };
@@ -39,7 +39,7 @@ export function useWebSocket(url) {
           setError(msg.message);
         } else if (msg.type === "state") {
           const last = historyRef.current[historyRef.current.length - 1];
-          if (last && msg.step < last.step) historyRef.current = []; // nowa gra
+          if (last && msg.step < last.step) historyRef.current = []; // new game
           if (!last || msg.step !== last.step) {
             historyRef.current = [
               ...historyRef.current.slice(-399),
