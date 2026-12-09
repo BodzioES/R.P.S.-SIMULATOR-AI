@@ -37,6 +37,7 @@ from .evaluate import CORNER_MAX, DECISIVE_TARGET, RANDOM_KD_FLOOR, combined_sco
 from .imitation import pretrain_from_bot
 from .model import ActorCritic
 from .policies import RandomPolicy
+from .symmetry import symmetrize
 from .train import RunWriter, _now, _tensorboard
 
 
@@ -47,13 +48,15 @@ class EvolutionConfig:
     games_per_member: int = 48       # gier na osobnika w pokoleniu (po rowno kazda frakcja)
     elite_frac: float = 0.25         # ile najlepszych przezywa i zostaje rodzicami
     sigma_init: float = 0.01         # poczatkowa sila mutacji (odchylenie szumu na wagach)
-    sigma_min: float = 1e-4
+    # rps-evo-3: przy 1e-4 sigma zjechala do ~0.0001 w ~90 pokolen i populacja przestala sie zmieniac
+    sigma_min: float = 2e-3
     sigma_max: float = 0.1
     sigma_tau: float = 0.2           # jak szybko ewoluuje sama sigma
     imitation_steps: int = 3000      # start: imitacja bota (gdy brak init_from)
     imitation_lr: float = 1e-3
     init_from: str = ""              # albo start z best_model.pt innego runu
     hidden: tuple = (256, 256)
+    symmetric: bool = True           # ruch usredniany po 8 obrotach/odbiciach planszy (app/ai/symmetry.py)
     eval_every: int = 5              # pokolen miedzy pelnymi ewaluacjami
     eval_games_per_type: int = 64
     device: str = "auto"
@@ -63,7 +66,8 @@ class EvolutionConfig:
 class Population:
     """P kopii aktora jako stos wag: Linear(i) -> W (P, out, in), b (P, out)."""
 
-    def __init__(self, base: ActorCritic, size: int):
+    def __init__(self, base: ActorCritic, size: int, symmetric: bool = False, fast: bool = False):
+        self.symmetric, self.fast = symmetric, fast
         linears = [m for m in base.actor if isinstance(m, torch.nn.Linear)]
         self.W = [m.weight.detach().unsqueeze(0).repeat(size, 1, 1).contiguous() for m in linears]
         self.b = [m.bias.detach().unsqueeze(0).repeat(size, 1).contiguous() for m in linears]
@@ -74,13 +78,30 @@ class Population:
 
     @torch.no_grad()
     def forward(self, obs):
-        """obs (P, M, D) -> ruch (P, M, 2); tanh miedzy warstwami jak w ActorCritic."""
+        """obs (P, M, D) -> ruch (P, M, 2); tanh miedzy warstwami jak w ActorCritic.
+
+        Przy fast=True (GPU) liczone w bf16: ~1.5x szybciej, a mutacje (sigma >= 2e-3) sa i tak
+        wieksze niz dokladnosc bf16. Pelna ewaluacja i demo licza w fp32 (ActorCritic.act).
+        """
         x = obs
-        for i, (W, b) in enumerate(zip(self.W, self.b)):
-            x = torch.baddbmm(b.unsqueeze(1), x, W.transpose(1, 2))
-            if i < len(self.W) - 1:
-                x = torch.tanh(x)
-        return x
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.fast and obs.is_cuda):
+            for i, (W, b) in enumerate(zip(self.W, self.b)):
+                x = torch.baddbmm(b.unsqueeze(1), x, W.transpose(1, 2))
+                if i < len(self.W) - 1:
+                    x = torch.tanh(x)
+        return x.float()
+
+    @torch.no_grad()
+    def act(self, flat):
+        """flat (P * X, D), kolejne bloki po X naleza do kolejnych osobnikow -> ruch (P * X, 2)."""
+        P, D = self.size, flat.shape[-1]
+        if not self.symmetric:
+            return self.forward(flat.view(P, -1, D)).reshape(-1, 2)
+
+        def batched(o8):  # (P*X, 8, D) -> (P*X, 8, 2), jedno mnozenie na osobnika dla wszystkich 8 wersji
+            return self.forward(o8.reshape(P, -1, D)).reshape(-1, 8, 2)
+
+        return symmetrize(batched, flat)
 
     @torch.no_grad()
     def copy_and_mutate(self, child_idx, parent_idx, sigma, gen):
@@ -109,13 +130,9 @@ class Population:
 def evaluate_population(pop: Population, opponent_act, env_cfg, reward_cfg, games_per_member, device, seed):
     """K/D (P,) kazdego osobnika: jego siec gra jedna frakcja, opponent_act dwiema pozostalymi."""
     P, M = pop.size, games_per_member
-    N, D = env_cfg.num_agents, env_cfg.obs_dim
     faction = (torch.arange(P * M, device=device) % 3)  # gry osobnika p: indeksy p*M .. p*M+M-1
 
-    def act(flat):
-        return pop.forward(flat.view(P, M * N, D)).reshape(P * M * N, 2)
-
-    res = play(act, opponent_act, env_cfg, reward_cfg, faction, device, seed)
+    res = play(pop.act, opponent_act, env_cfg, reward_cfg, faction, device, seed)
     kills = res["kills"][:, 0].view(P, M).sum(1)
     deaths = res["deaths"][:, 0].view(P, M).sum(1)
     return kills / deaths.clamp(min=1)
@@ -125,12 +142,8 @@ def population_self_play(pop: Population, env_cfg, reward_cfg, games_per_member,
     """Self-play: wszystkie frakcje gra siec osobnika. Zwraca (odsetek gier rozstrzygnietych (P,),
     udzial czasu agentow w kacie (P,))."""
     P, M = pop.size, games_per_member
-    N, D = env_cfg.num_agents, env_cfg.obs_dim
 
-    def act(flat):
-        return pop.forward(flat.view(P, M * N, D)).reshape(P * M * N, 2)
-
-    res = play(act, act, env_cfg, reward_cfg, torch.full((P * M,), -1, device=device), device, seed)
+    res = play(pop.act, pop.act, env_cfg, reward_cfg, torch.full((P * M,), -1, device=device), device, seed)
     decisive = (res["winner"] >= 0).float().view(P, M).mean(1)
     corner = res["corner_steps"].view(P, M).sum(1) / res["model_steps"].view(P, M).sum(1).clamp(min=1)
     return decisive, corner
@@ -180,7 +193,10 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
         base = ActorCritic.load(Path(checkpoints_dir) / ecfg.init_from / "best_model.pt", device)
     else:
         base = ActorCritic(D, list(ecfg.hidden)).to(device)
-    pop = Population(base, P)
+    if resume:
+        ecfg.symmetric = bool(data["training"].get("symmetric", False))  # jak w istniejacym runie
+    base.symmetric = ecfg.symmetric
+    pop = Population(base, P, ecfg.symmetric, fast=True)
     sigma = torch.full((P,), ecfg.sigma_init, device=device)
     fit_sum = torch.zeros(P, device=device)   # suma ocen (dla sredniej)
     fit_n = torch.zeros(P, device=device)     # liczba ocen
@@ -211,14 +227,15 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
     print(f"Run: {run_dir.resolve()}")
     print(f"Urzadzenie: {device}" + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
     print(f"Ewolucja: populacja {P}, elity {n_elite}, {ecfg.games_per_member} gier na osobnika "
-          f"= {P * ecfg.games_per_member} gier na pokolenie\n")
+          f"= {P * ecfg.games_per_member} gier na pokolenie, polityka symetryczna: "
+          f"{'tak' if ecfg.symmetric else 'nie'}\n")
 
     if not resume and not ecfg.init_from and ecfg.imitation_steps > 0:
         print(f"Imitacja bota: {ecfg.imitation_steps} krokow uczenia nadzorowanego...")
         history = pretrain_from_bot(base, env_cfg, reward_cfg, device, ecfg.imitation_steps,
                                     lr=ecfg.imitation_lr, seed=ecfg.seed + 3)
         writer.update_results(imitation={"steps": ecfg.imitation_steps, "loss": history})
-        pop = Population(base, P)
+        pop = Population(base, P, ecfg.symmetric, fast=True)
         print()
     if not resume:
         # osobnik 0 = czysty start, reszta = start + mutacja

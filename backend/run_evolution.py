@@ -26,6 +26,9 @@ def main():
     p.add_argument("--games", type=int, default=d.games_per_member, help="gier na osobnika w pokoleniu")
     p.add_argument("--elite-frac", type=float, default=d.elite_frac, help="ulamek najlepszych, ktorzy przezywaja")
     p.add_argument("--sigma", type=float, default=d.sigma_init, help="poczatkowa sila mutacji wag")
+    p.add_argument("--sigma-min", type=float, default=d.sigma_min, help="dolna granica sily mutacji")
+    p.add_argument("--no-symmetric", action="store_true",
+                   help="bez usredniania ruchu po obrotach/odbiciach planszy (jak rps-evo-1..3)")
     p.add_argument("--eval-every", type=int, default=d.eval_every, help="pokolen miedzy pelnymi ewaluacjami")
     p.add_argument("--init-from", default=d.init_from, help="start z best_model.pt podanego runu (bez imitacji)")
     p.add_argument("--imitation-steps", type=int, default=d.imitation_steps)
@@ -34,7 +37,8 @@ def main():
     a = p.parse_args()
 
     ecfg = EvolutionConfig(population=a.population, generations=a.generations, games_per_member=a.games,
-                           elite_frac=a.elite_frac, sigma_init=a.sigma, eval_every=a.eval_every,
+                           elite_frac=a.elite_frac, sigma_init=a.sigma, sigma_min=a.sigma_min,
+                           symmetric=not a.no_symmetric, eval_every=a.eval_every,
                            init_from=a.init_from, imitation_steps=a.imitation_steps, device=a.device, seed=a.seed)
     evolve(a.name, EnvConfig(), RewardConfig(), ecfg, resume=a.resume)
 

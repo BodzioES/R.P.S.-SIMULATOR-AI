@@ -49,8 +49,9 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
         obs = env.observe()
         is_model = (model_faction[:, None] < 0) | (env.types == model_faction[:, None])  # (G, N)
         flat = obs.reshape(G * N, -1)
-        actions = torch.where(is_model[..., None], act(flat).reshape(G, N, 2),
-                              opponent_act(flat).reshape(G, N, 2))
+        own = act(flat).reshape(G, N, 2)
+        other = own if opponent_act is act else opponent_act(flat).reshape(G, N, 2)  # self-play: raz
+        actions = torch.where(is_model[..., None], own, other)
         _, term, trunc, info = env.step(actions)
         a = active[:, None]
         in_corner = (torch.minimum(env.pos - env.lo, env.hi - env.pos) < CORNER_DIST).all(dim=-1)  # (G, N)
