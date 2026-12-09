@@ -11,7 +11,7 @@ Jedno pokolenie:
      na GPU, siec kazdego osobnika liczona jednym batchowanym mnozeniem macierzy.
      To samo vs gracze losowi. fitness = wynik jak przy wyborze best_model (combined_score):
      K/D vs bot, karany, gdy K/D vs losowi spada ponizej progu albo gdy w self-play (wszystkie
-     frakcje gra ta sama siec) za malo gier sie konczy.
+     frakcje gra ta sama siec) za malo gier sie konczy albo agenci za dlugo siedza w katach.
   2. selekcja: elite_frac najlepszych przezywa bez zmian; reszte zastepuja kopie losowych elit
      z mutacja (szum gaussowski na wagach aktora).
   3. Kazdy osobnik ma wlasna sile mutacji sigma, ktora tez ewoluuje (dziecko dostaje
@@ -33,7 +33,7 @@ import torch
 
 from ..config import CHECKPOINT_FORMAT, OBS_VERSION, EnvConfig, RewardConfig
 from .bots import HeuristicPolicy
-from .evaluate import DECISIVE_TARGET, RANDOM_KD_FLOOR, combined_score, evaluate_self_play, evaluate_vs_heuristic, evaluate_vs_random, play
+from .evaluate import CORNER_MAX, DECISIVE_TARGET, RANDOM_KD_FLOOR, combined_score, evaluate_self_play, evaluate_vs_heuristic, evaluate_vs_random, play
 from .imitation import pretrain_from_bot
 from .model import ActorCritic
 from .policies import RandomPolicy
@@ -121,8 +121,9 @@ def evaluate_population(pop: Population, opponent_act, env_cfg, reward_cfg, game
     return kills / deaths.clamp(min=1)
 
 
-def population_decisive_rate(pop: Population, env_cfg, reward_cfg, games_per_member, device, seed):
-    """Self-play: wszystkie frakcje gra siec osobnika. Zwraca odsetek gier rozstrzygnietych (P,)."""
+def population_self_play(pop: Population, env_cfg, reward_cfg, games_per_member, device, seed):
+    """Self-play: wszystkie frakcje gra siec osobnika. Zwraca (odsetek gier rozstrzygnietych (P,),
+    udzial czasu agentow w kacie (P,))."""
     P, M = pop.size, games_per_member
     N, D = env_cfg.num_agents, env_cfg.obs_dim
 
@@ -130,13 +131,16 @@ def population_decisive_rate(pop: Population, env_cfg, reward_cfg, games_per_mem
         return pop.forward(flat.view(P, M * N, D)).reshape(P * M * N, 2)
 
     res = play(act, act, env_cfg, reward_cfg, torch.full((P * M,), -1, device=device), device, seed)
-    return (res["winner"] >= 0).float().view(P, M).mean(1)
+    decisive = (res["winner"] >= 0).float().view(P, M).mean(1)
+    corner = res["corner_steps"].view(P, M).sum(1) / res["model_steps"].view(P, M).sum(1).clamp(min=1)
+    return decisive, corner
 
 
-def population_fitness(kd_random, kd_bot, decisive_rate):
+def population_fitness(kd_random, kd_bot, decisive_rate, corner_share):
     """To samo kryterium co przy wyborze best_model (combined_score), dla calej populacji naraz."""
     return (kd_bot.clamp(min=0) * (kd_random.clamp(min=0) / RANDOM_KD_FLOOR).clamp(max=1.0)
-            * (decisive_rate.clamp(min=0) / DECISIVE_TARGET).clamp(max=1.0))
+            * (decisive_rate.clamp(min=0) / DECISIVE_TARGET).clamp(max=1.0)
+            * (CORNER_MAX / corner_share.clamp(min=1e-9)).clamp(max=1.0))
 
 
 def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardConfig = RewardConfig(),
@@ -229,7 +233,7 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
         vs_r = evaluate_vs_random(act, env_cfg, reward_cfg, n, device)
         vs_h = evaluate_vs_heuristic(act, env_cfg, reward_cfg, n, device)
         sp = evaluate_self_play(act, env_cfg, reward_cfg, 2 * n, device)
-        score = combined_score(vs_r["kd"], vs_h["kd"], sp["decisive_rate"])
+        score = combined_score(vs_r["kd"], vs_h["kd"], sp["decisive_rate"], sp["corner_share"])
         model.save(run_dir / "model.pt")
         torch.save({"pop": pop.state(), "sigma": sigma, "fit_sum": fit_sum, "fit_n": fit_n,
                     "generation": generation}, run_dir / "population.pt")
@@ -248,7 +252,7 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
                 for k, v in res.items():
                     tb.add_scalar(f"eval/{prefix}_{k}", v, generation)
         print(f"[eval]  pokolenie {generation:>4} | osobnik {i:>3} | K/D vs losowi {vs_r['kd']:.2f} | "
-              f"K/D vs bot {vs_h['kd']:.2f} (cel > 1.0) | self-play rozstrz. {sp['decisive_rate']:.2f} | "
+              f"K/D vs bot {vs_h['kd']:.2f} (cel > 1.0) | self-play rozstrz. {sp['decisive_rate']:.2f}, w kacie {sp['corner_share']:.2f} | "
               f"wynik {score:.2f}"
               + ("  <- nowy best_model" if improved else ""), flush=True)
 
@@ -262,8 +266,8 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
         kd_h = evaluate_population(pop, bot, env_cfg, reward_cfg, ecfg.games_per_member, device, seed)
         kd_r = evaluate_population(pop, RandomPolicy(seed).act, env_cfg, reward_cfg, ecfg.games_per_member,
                                    device, seed + 500)
-        dec = population_decisive_rate(pop, env_cfg, reward_cfg, ecfg.games_per_member, device, seed + 900)
-        kd = population_fitness(kd_r, kd_h, dec)
+        dec, corner = population_self_play(pop, env_cfg, reward_cfg, ecfg.games_per_member, device, seed + 900)
+        kd = population_fitness(kd_r, kd_h, dec, corner)
         fit_sum += kd
         fit_n += 1
         fit = fit_sum / fit_n
@@ -275,7 +279,7 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
         fl = fit.tolist()
         print(f"pok {g + 1:>4}/{last_gen} | {time.time() - t_gen:4.1f} s | wynik: max {float(kd.max()):.2f}, "
               f"srednio {float(kd.mean()):.2f} | K/D srednio: bot {float(kd_h.mean()):.2f}, "
-              f"losowi {float(kd_r.mean()):.2f} | self-play rozstrz. {float(dec.mean()):.2f} | najlepszy {fl[best]:.2f} "
+              f"losowi {float(kd_r.mean()):.2f} | self-play rozstrz. {float(dec.mean()):.2f}, w kacie {float(corner.mean()):.2f} | najlepszy {fl[best]:.2f} "
               f"(ocen {int(fit_n[best])}) | elity srednio {float(fit[elite].mean()):.2f} | "
               f"sigma mediana {float(sigma.median()):.4f}", flush=True)
         if tb:
@@ -284,6 +288,7 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
             tb.add_scalar("evo/kd_bot_mean", float(kd_h.mean()), g + 1)
             tb.add_scalar("evo/kd_random_mean", float(kd_r.mean()), g + 1)
             tb.add_scalar("evo/selfplay_decisive_mean", float(dec.mean()), g + 1)
+            tb.add_scalar("evo/selfplay_corner_mean", float(corner.mean()), g + 1)
             tb.add_scalar("evo/best_avg_fitness", fl[best], g + 1)
             tb.add_scalar("evo/elite_avg_fitness", float(fit[elite].mean()), g + 1)
             tb.add_scalar("evo/sigma_median", float(sigma.median()), g + 1)

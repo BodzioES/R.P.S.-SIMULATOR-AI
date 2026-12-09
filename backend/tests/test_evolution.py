@@ -1,5 +1,6 @@
 import json
 
+import pytest
 import torch
 
 from app.ai.evolve import EvolutionConfig, Population, evolve
@@ -47,6 +48,8 @@ def test_population_fitness_matches_combined_score():
 
     kd_r, kd_h = torch.tensor([10.8, 5.0, 1.0, 4.0, 11.4]), torch.tensor([0.83, 1.12, 1.2, 0.0, 4.16])
     dec = torch.tensor([1.0, 0.95, 1.0, 1.0, 0.2])
-    expected = [combined_score(*x) for x in zip(kd_r.tolist(), kd_h.tolist(), dec.tolist())]
-    assert torch.allclose(population_fitness(kd_r, kd_h, dec), torch.tensor(expected))
+    corner = torch.tensor([0.1, 0.14, 0.3, 0.0, 0.35])
+    expected = [combined_score(*x) for x in zip(kd_r.tolist(), kd_h.tolist(), dec.tolist(), corner.tolist())]
+    assert torch.allclose(population_fitness(kd_r, kd_h, dec, corner), torch.tensor(expected))
     assert combined_score(11.4, 4.16, 0.2) < combined_score(5.0, 1.12, 1.0)  # rps-evo-1 przegrywa z imitacja
+    assert combined_score(11.0, 3.88, 0.95, 0.51) == pytest.approx(3.88 * 0.2 / 0.51)  # rps-evo-2: kara za katy

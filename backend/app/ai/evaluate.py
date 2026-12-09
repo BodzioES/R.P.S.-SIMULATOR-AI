@@ -6,7 +6,7 @@ a dwie pozostale przeciwnikiem. Liczymy ja przeciw dwom przeciwnikom:
   - botowi heurystycznemu ("gon ofiare, uciekaj przed bliskim drapieznikiem"): kompetentny
     przeciwnik. K/D > 1 oznacza, ze model gra lepiej niz ta prosta strategia.
 Wynik laczny (score, combined_score) = K/D vs bot, karany gdy K/D vs losowi < 2 albo gdy w self-play
-konczy sie < 90% gier; po nim wybierany jest best_model.
+konczy sie < 90% gier, albo gdy agenci siedza w katach; po nim wybierany jest best_model.
 Gracz identyczny z przeciwnikiem ma K/D ~ 1.0 (gra jest symetryczna).
 
 Uwaga: koncowy udzial frakcji NIE jest dobra miara umiejetnosci. W RPS frakcja, ktora
@@ -20,6 +20,8 @@ from ..config import EnvConfig, RewardConfig
 from ..env.core import RPSBatch
 from .bots import HeuristicPolicy
 from .policies import RandomPolicy
+
+CORNER_DIST = 2.0  # agent jest 'w kacie', gdy jest blizej niz tyle od dwoch scian naraz
 
 
 @torch.no_grad()
@@ -39,6 +41,8 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
     winner = torch.full((G,), -1, dtype=torch.long, device=device)
     final = torch.zeros(G, 3, dtype=torch.long, device=device)
     conversions = torch.zeros(G, dtype=torch.long, device=device)
+    corner_steps = torch.zeros(G, device=device)  # kroki agentow modelu spedzone w kacie
+    model_steps = torch.zeros(G, device=device)
 
     max_steps = env_cfg.episode_length if env_cfg.episode_length > 0 else 1000
     for _ in range(max_steps):  # stala liczba krokow -> zero synchronizacji z GPU w petli
@@ -49,6 +53,9 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
                               opponent_act(flat).reshape(G, N, 2))
         _, term, trunc, info = env.step(actions)
         a = active[:, None]
+        in_corner = (torch.minimum(env.pos - env.lo, env.hi - env.pos) < CORNER_DIST).all(dim=-1)  # (G, N)
+        corner_steps += (in_corner & is_model & a).sum(dim=1)
+        model_steps += (is_model & a).sum(dim=1)
         for col, who in ((0, is_model), (1, ~is_model)):
             kills[:, col] += (info["captures"] * (who & a)).sum(dim=1)
             deaths[:, col] += (info["converted"] & who & a).sum(dim=1)
@@ -59,7 +66,8 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
         conversions = torch.where(ended, env.total_conversions, conversions)
         active &= ~ended
     return {"kills": kills, "deaths": deaths, "length": length, "winner": winner,
-            "final": final, "conversions": conversions, "model_faction": model_faction}
+            "final": final, "conversions": conversions, "model_faction": model_faction,
+            "corner_steps": corner_steps, "model_steps": model_steps}
 
 
 def evaluate_vs(act, opponent_act, env_cfg, reward_cfg, games_per_type=64, device="cpu", seed=10_000):
@@ -87,18 +95,23 @@ def evaluate_vs_heuristic(act, env_cfg, reward_cfg, games_per_type=64, device="c
 
 RANDOM_KD_FLOOR = 2.0   # ponizej tego K/D vs losowi model jest karany proporcjonalnie
 DECISIVE_TARGET = 0.9   # ponizej tego odsetka rozstrzygnietych gier w self-play model jest karany
+CORNER_MAX = 0.2        # powyzej tego udzialu czasu w kacie (self-play) model jest karany; bot: ~0.14
 
 
-def combined_score(kd_random: float, kd_heuristic: float, decisive_rate: float = 1.0) -> float:
+def combined_score(kd_random: float, kd_heuristic: float, decisive_rate: float = 1.0,
+                   corner_share: float = 0.0) -> float:
     """Wynik do wyboru best_model: liczy sie K/D vs bot.
 
     K/D vs losowi jest tylko progiem (RANDOM_KD_FLOOR) - powyzej niego nie daje
     nic wiecej, wiec model nie moze "nadrobic" slabej gry z botem bijac losowych.
     decisive_rate (self-play) tez jest progiem: rps-evo-1 mial K/D vs bot ~4, ale gral tak
     defensywnie, ze miedzy soba gry konczyly sie tylko w 20% (frakcje krazyly w nieskonczonosc).
+    corner_share (self-play): rps-evo-2 spedzal 51% czasu w katach (bot 14%) i 91% gier konczyl
+    w tej samej cwiartce planszy. Powyzej CORNER_MAX wynik maleje proporcjonalnie (CORNER_MAX / udzial).
     """
     kd_r, kd_h = max(kd_random, 0.0), max(kd_heuristic, 0.0)
-    return kd_h * min(1.0, kd_r / RANDOM_KD_FLOOR) * min(1.0, max(decisive_rate, 0.0) / DECISIVE_TARGET)
+    return (kd_h * min(1.0, kd_r / RANDOM_KD_FLOOR) * min(1.0, max(decisive_rate, 0.0) / DECISIVE_TARGET)
+            * min(1.0, CORNER_MAX / max(corner_share, 1e-9)))
 
 
 def evaluate_self_play(act, env_cfg, reward_cfg, n_games=64, device="cpu", seed=20_000):
@@ -107,4 +120,5 @@ def evaluate_self_play(act, env_cfg, reward_cfg, n_games=64, device="cpu", seed=
         "decisive_rate": float((res["winner"] >= 0).float().mean()),
         "mean_length": float(res["length"].float().mean()),
         "conversions": float(res["conversions"].float().mean()),
+        "corner_share": float(res["corner_steps"].sum() / res["model_steps"].sum().clamp(min=1)),
     }

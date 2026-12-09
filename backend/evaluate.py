@@ -40,8 +40,9 @@ def main():
         sp = evaluate_self_play(act, env, rew, 3 * a.games, a.device)
         model_sp = model_sp or sp
         print(f"{label} : rozstrzygniete {sp['decisive_rate']:.2f}, srednia dlugosc "
-              f"{sp['mean_length']:.0f}/{env.episode_length}, przejecia {sp['conversions']:.1f}")
-    print(f"\nWynik laczny    : {combined_score(vs['kd'], vh['kd'], model_sp['decisive_rate']):.2f}")
+              f"{sp['mean_length']:.0f}/{env.episode_length}, przejecia {sp['conversions']:.1f}, "
+              f"czas w kacie {sp['corner_share']:.2f}")
+    print(f"\nWynik laczny    : {combined_score(vs['kd'], vh['kd'], model_sp['decisive_rate'], model_sp['corner_share']):.2f}")
 
 
 if __name__ == "__main__":

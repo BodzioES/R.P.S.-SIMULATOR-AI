@@ -248,7 +248,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
         vs_h = evaluate_vs_heuristic(act, env_cfg, reward_cfg, n, device)
         sp = evaluate_self_play(act, env_cfg, reward_cfg, 2 * n, device)
         model.train()
-        score = combined_score(vs_r["kd"], vs_h["kd"], sp["decisive_rate"])
+        score = combined_score(vs_r["kd"], vs_h["kd"], sp["decisive_rate"], sp["corner_share"])
         model.save(run_dir / "model.pt")
         torch.save({"model": model.state_dict(), "optim": optim.state_dict(), "game_steps": game_steps},
                    run_dir / "train_state.pt")
