@@ -2,6 +2,8 @@ export default function StatsPanel({ snapshot }) {
   const step = snapshot?.step ?? 0;
   const pops = snapshot?.populations ?? {};
   const winner = snapshot?.winner;
+  const done = snapshot?.done ?? false;
+  const seconds = snapshot?.seconds ?? 0;
   const rock = pops.ROCK ?? 0;
   const paper = pops.PAPER ?? 0;
   const scissors = pops.SCISSORS ?? 0;
@@ -19,6 +21,7 @@ export default function StatsPanel({ snapshot }) {
 
       <div className="step-counter">
         <span>Step: {step}</span>
+        <span>Time: {seconds.toFixed(1)} s</span>
       </div>
 
       <div className="faction-counts">
@@ -41,7 +44,9 @@ export default function StatsPanel({ snapshot }) {
 
       <div className="dominance">
         {winner ? (
-          <strong>{winner} wins!</strong>
+          <strong>{winner} wins in {seconds.toFixed(1)} s!</strong>
+        ) : done ? (
+          <strong>Time limit: no winner after {seconds.toFixed(1)} s</strong>
         ) : (
           <span>Dominant: <strong>{dominant}</strong> ({dominantPct}%)</span>
         )}

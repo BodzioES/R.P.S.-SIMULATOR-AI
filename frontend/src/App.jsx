@@ -50,7 +50,8 @@ export default function App() {
               <span>
                 {latest
                   ? `${latest.board_size}×${latest.board_size}, ${latest.agents.length} agents, ` +
-                    `max ${latest.episode_length} steps`
+                    `max ${latest.episode_length} steps ` +
+                    `(${(latest.episode_length * latest.tick_seconds).toFixed(1)} s)`
                   : "-"}
               </span>
             </p>

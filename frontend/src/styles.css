@@ -286,32 +286,13 @@ h1 {
   margin-bottom: 12px;
 }
 
-.progress-section {
-  margin-bottom: 16px;
-}
-
-.progress-label {
+.step-counter {
   display: flex;
   justify-content: space-between;
-  font-size: 12px;
   font-family: 'JetBrains Mono', monospace;
+  font-size: 13px;
   color: var(--text-muted);
-  margin-bottom: 6px;
-}
-
-.progress-bar {
-  height: 6px;
-  background: rgba(255, 255, 255, 0.04);
-  border-radius: 3px;
-  overflow: hidden;
-}
-
-.progress-fill {
-  height: 100%;
-  background: linear-gradient(90deg, var(--accent), #a78bfa);
-  border-radius: 3px;
-  transition: width 0.3s ease;
-  box-shadow: 0 0 8px var(--accent-glow);
+  margin-bottom: 12px;
 }
 
 .faction-counts {

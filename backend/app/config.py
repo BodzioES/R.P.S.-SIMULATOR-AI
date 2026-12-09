@@ -1,19 +1,23 @@
-"""Konfiguracja srodowiska i nagrod.
+"""Environment and reward configuration.
 
-Jedno zrodlo prawdy: te same obiekty sa uzywane w treningu, ewaluacji i w demo.
-Trening zapisuje je do checkpoints/<run>/config.json, a demo odtwarza je z tego pliku,
-wiec model zawsze dziala w dokladnie takich warunkach, w jakich byl trenowany.
+Single source of truth: the same objects are used in training, evaluation and the demo.
+Training writes them to checkpoints/<run>/config.json and the demo rebuilds them from that file,
+so a model always runs in exactly the conditions it was trained in.
 """
 from dataclasses import asdict, dataclass, fields
 
-# Zmien, gdy zmieni sie uklad wektora obserwacji (stare modele przestana sie ladowac).
+# Bump when the observation layout changes (old models will refuse to load).
 OBS_VERSION = 2
 CHECKPOINT_FORMAT = 2
 
-# cechy jednego sasiada: dx, dy, sojusznik, ofiara, drapieznik
+# features of one neighbor: dx, dy, ally, prey, predator
+# The demo plays one simulation step per tick: a game of episode_length steps lasts
+# at most episode_length * DEMO_TICK_SECONDS seconds (400 steps = 13.3 s).
+DEMO_TICK_SECONDS = 1 / 30
+
 NEIGHBOR_FEATURES = 5
-# sciany(4) + udzialy populacji(3) + liczebnosc w zasiegu wzroku(3)
-# + radar do najblizszej ofiary(3) + radar do najblizszego drapieznika(3) + czas(1)
+# walls(4) + population shares(3) + counts within vision(3)
+# + radar to the nearest prey(3) + radar to the nearest predator(3) + time(1)
 GLOBAL_FEATURES = 17
 
 
@@ -37,7 +41,7 @@ class EnvConfig:
 
     @property
     def radar_offset(self) -> int:
-        """Indeks radaru w obserwacji: [ofiara dx, dy, jest, drapieznik dx, dy, jest]."""
+        """Index of the radar in the observation: [prey dx, dy, exists, predator dx, dy, exists]."""
         return self.vision_k * NEIGHBOR_FEATURES + 10
 
     def to_dict(self) -> dict:
@@ -50,23 +54,23 @@ class EnvConfig:
 
 @dataclass(frozen=True)
 class RewardConfig:
-    # podstawowe sygnaly
-    convert_bonus: float = 1.0       # za przejecie przeciwnika
-    converted_penalty: float = 1.0   # za bycie przejetym
-    draw_penalty: float = 1.0        # koniec czasu bez zwyciezcy
-    # shaping potencjalowy: phi = -w_prey * d_ofiary + w_pred * min(d_drapieznika, strefa_zagrozenia)
+    # core signals
+    convert_bonus: float = 1.0       # for converting an opponent
+    converted_penalty: float = 1.0   # for being converted
+    draw_penalty: float = 1.0        # time ran out without a winner
+    # potential-based shaping: phi = -w_prey * d_prey + w_pred * min(d_predator, danger_radius)
     shaping_coef: float = 1.0
     prey_weight: float = 1.0
     predator_weight: float = 1.0
-    danger_radius: float = 2.5       # ucieczka oplaca sie tylko, gdy drapieznik jest blisko
-    gamma: float = 0.99              # musi byc rowne gamma z PPO
-    # kary za unikanie gry. Musza byc MALE: przejecie zdarza sie kilka razy na 100 krokow,
-    # a kara placona co krok szybko je przewaza. Przy 0.02 za bezruch model uczyl sie
-    # "ruszaj sie za wszelka cene" i wpadal na drapieznikow (K/D ~0.6, gorzej niz losowy).
+    danger_radius: float = 2.5       # fleeing only pays off when the predator is close
+    gamma: float = 0.99              # must equal the PPO gamma
+    # penalties for avoiding the game. They must be SMALL: a conversion happens a few times per
+    # 100 steps and a per-step penalty quickly outweighs it. With 0.02 for standing still the model
+    # learned "move at any cost" and ran into predators (K/D ~0.6, worse than random).
     wall_margin: float = 1.0
     wall_penalty: float = 0.003
-    corner_penalty: float = 0.005    # dodatkowo, gdy agent jest przy dwoch scianach naraz
-    stagnation_alpha: float = 0.05   # pamiec srednia pozycji (~20 krokow)
+    corner_penalty: float = 0.005    # extra, when the agent touches two walls at once
+    stagnation_alpha: float = 0.05   # moving-average memory of the position (~20 steps)
     stagnation_radius: float = 1.0
     stagnation_penalty: float = 0.002
 
@@ -82,5 +86,5 @@ def _known(cls, data: dict) -> dict:
     names = {f.name for f in fields(cls)}
     unknown = set(data) - names
     if unknown:
-        raise ValueError(f"Nieznane pola {cls.__name__}: {sorted(unknown)}")
+        raise ValueError(f"Unknown {cls.__name__} fields: {sorted(unknown)}")
     return {k: v for k, v in data.items() if k in names}

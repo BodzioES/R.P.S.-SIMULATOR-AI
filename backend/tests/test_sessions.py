@@ -1,6 +1,6 @@
 import pytest
 
-pytest.importorskip("httpx2", reason="TestClient wymaga: pip install httpx2")
+pytest.importorskip("httpx2", reason="TestClient needs: pip install httpx2")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.main import app  # noqa: E402
@@ -20,7 +20,7 @@ def next_of(ws, kind, pred=lambda m: True, limit=200):
         msg = ws.receive_json()
         if msg["type"] == kind and pred(msg):
             return msg
-    raise AssertionError(f"brak wiadomosci {kind}")
+    raise AssertionError(f"no {kind} message")
 
 
 def test_models_endpoint(client):
@@ -37,6 +37,7 @@ def test_trained_session_runs_with_checkpoint_conditions(client):
         st = next_of(ws, "state", lambda m: m["running"] and m["step"] > 2)
         assert st["policy"] == "AI (tiny)"
         assert st["board_size"] == SMALL.board_size
+        assert st["seconds"] == pytest.approx(st["step"] * sessions.TICK_SECONDS, abs=0.01)
         assert len(st["agents"]) == SMALL.num_agents
         ws.send_json({"cmd": "stop"})
         st = next_of(ws, "state", lambda m: not m["running"])
@@ -56,7 +57,7 @@ def test_sessions_are_independent(client):
 def test_invalid_commands_are_rejected(client):
     with client.websocket_connect("/ws") as ws:
         next_of(ws, "hello")
-        for bad in ("nie json", '{"cmd": "rm -rf"}', '{"cmd": "start", "mode": "god"}',
+        for bad in ("not json", '{"cmd": "rm -rf"}', '{"cmd": "start", "mode": "god"}',
                     '{"cmd": "start", "mode": "trained", "model": "../../etc"}'):
             ws.send_text(bad)
             assert next_of(ws, "error")["message"]
@@ -67,4 +68,4 @@ def test_session_limit(client, monkeypatch):
     with client.websocket_connect("/ws") as a:
         next_of(a, "hello")
         with client.websocket_connect("/ws") as b:
-            assert "pelny" in b.receive_json()["message"]
+            assert "full" in b.receive_json()["message"]
