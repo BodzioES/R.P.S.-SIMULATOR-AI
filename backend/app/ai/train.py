@@ -281,6 +281,7 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
 
     t0, t_log, steps_log = time.time(), time.time(), game_steps
     next_eval = game_steps + tcfg.eval_every_steps
+    evaluated_at = -1
     lr0, lr_min = tcfg.learning_rate, tcfg.learning_rate * tcfg.lr_final_frac
 
     for it in range(n_iters):
@@ -419,8 +420,10 @@ def train(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCon
         if game_steps >= next_eval:
             next_eval += tcfg.eval_every_steps
             evaluate()
+            evaluated_at = game_steps
 
-    evaluate()  # koncowa ewaluacja + zapis model.pt / train_state.pt
+    if evaluated_at != game_steps:
+        evaluate()  # koncowa ewaluacja + zapis model.pt / train_state.pt
     writer.update_results(finished=_now())
     if tb:
         tb.close()
