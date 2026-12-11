@@ -268,6 +268,13 @@ get zero weights, so generation 0 plays exactly like the starting model. `evalua
 | `rps-evo-2` | + finished games | 3.88 | 88 % | 11.04 | 95 % | **51 %** of time in corners, one quadrant |
 | `rps-evo-3` | + corner penalty | 3.09 | 85 % | 4.85 | 90 % | 65 % of games end in one quadrant |
 | **`rps-evo-4`** | + symmetric policy, from `rps-2.6` | **3.37** | **92 %** | 5.27 | 91 % | – |
+| `rps-evo-5` | + agent persona, from `rps-evo-4` | 3.23 | 92 % | 6.22 | 87 % | allies still stack (5.04) |
+
+**Persona (`rps-evo-5`).** Measured with `evaluate.py` in the same conditions, stacked allies in
+self-play dropped from 6.50 (`rps-evo-4`) to 5.04. Nothing rewarded that directly; evolution picked
+it. K/D vs the bot stayed the same (3.23 vs 3.12 in the same run of `evaluate.py`), K/D vs random
+rose from 4.64 to 6.22. The heuristic bot stacks too (4.88): a predator converts a whole touching
+group in place, and agents may overlap, so the persona alone cannot remove the balls.
 
 `python evaluate.py --name rps-evo-4` (game time = seconds at demo speed, 30 steps/s):
 
