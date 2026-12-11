@@ -6,6 +6,7 @@ Examples (from backend/, with the .venv active):
   python run_evolution.py --name rps-evo-4 --resume --generations 50   # more generations
   python run_evolution.py --name rps-evo-5 --init-from rps-evo-4    # adds a 4-number persona per agent
   python run_evolution.py --name x --init-from rps-evo-4 --persona 0   # without a persona
+  python run_evolution.py --name rps-evo-6 --init-from rps-evo-5 --ally-overlap 0.35   # allies pushed apart
 Progress:  tensorboard --logdir runs
 """
 import argparse
@@ -33,6 +34,9 @@ def main():
                    help="do not average the move over board rotations/reflections (as in rps-evo-1..3)")
     p.add_argument("--persona", type=int, default=d.persona_dim,
                    help="numbers in each agent's persona vector (0 = no persona, as in rps-evo-1..4)")
+    p.add_argument("--ally-overlap", type=float, default=None,
+                   help="how deep allies may overlap (share of the diameter, e.g. 0.35); deeper is pushed "
+                        "apart. Default: as in the --init-from model (1.0 = no pushing)")
     p.add_argument("--eval-every", type=int, default=d.eval_every, help="generations between full evaluations")
     p.add_argument("--init-from", default=d.init_from, help="start from best_model.pt of the given run (no imitation)")
     p.add_argument("--imitation-steps", type=int, default=d.imitation_steps)
@@ -44,7 +48,8 @@ def main():
                            elite_frac=a.elite_frac, sigma_init=a.sigma, sigma_min=a.sigma_min,
                            symmetric=not a.no_symmetric, persona_dim=a.persona, eval_every=a.eval_every,
                            init_from=a.init_from, imitation_steps=a.imitation_steps, device=a.device, seed=a.seed)
-    evolve(a.name, EnvConfig(), RewardConfig(), ecfg, resume=a.resume)
+    overrides = {} if a.ally_overlap is None else {"ally_max_overlap": a.ally_overlap}
+    evolve(a.name, EnvConfig(), RewardConfig(), ecfg, resume=a.resume, env_overrides=overrides)
 
 
 if __name__ == "__main__":

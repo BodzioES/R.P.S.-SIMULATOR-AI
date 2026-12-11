@@ -30,6 +30,10 @@ class EnvConfig:
     agent_radius: float = 0.5
     vision_radius: float = 6.0
     vision_k: int = 8
+    # How deep two allies (same faction) may overlap, as a share of the agent diameter. Deeper
+    # overlaps are pushed apart, so a faction no longer collapses into one ball. 1.0 = no pushing
+    # (rps-evo-1..5); 0.35 = soft balls that may sink 35 % into each other.
+    ally_max_overlap: float = 1.0
 
     @property
     def num_agents(self) -> int:

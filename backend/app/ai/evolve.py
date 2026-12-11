@@ -31,6 +31,7 @@ faction stacked into a single ball). Starting from a model without a persona, th
 zero weights, so generation 0 plays exactly like the starting model.
 """
 import copy
+import dataclasses
 import json
 import time
 from dataclasses import asdict, dataclass
@@ -178,7 +179,9 @@ def population_fitness(kd_random, kd_bot, decisive_rate, corner_share):
 
 def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardConfig = RewardConfig(),
            ecfg: EvolutionConfig = EvolutionConfig(), checkpoints_dir="checkpoints", log_dir="runs",
-           resume: bool = False):
+           resume: bool = False, env_overrides: dict | None = None):
+    """env_overrides: EnvConfig fields changed for a new run, also on top of --init-from
+    (e.g. {"ally_max_overlap": 0.35}: continue a model in new physics)."""
     run_dir = Path(checkpoints_dir) / run_name
     if resume:
         data = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
@@ -190,6 +193,8 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
         src = json.loads((Path(checkpoints_dir) / ecfg.init_from / "config.json").read_text(encoding="utf-8"))
         env_cfg = EnvConfig.from_dict(src["env"])  # starting from another run's weights = its game conditions
         reward_cfg = RewardConfig.from_dict(src["reward"])
+    if env_overrides and not resume:
+        env_cfg = dataclasses.replace(env_cfg, **env_overrides)
     if env_cfg.episode_length <= 0:
         raise ValueError("Training needs a finite episode_length.")
 
@@ -302,7 +307,7 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
                     tb.add_scalar(f"eval/{prefix}_{k}", v, generation)
         print(f"[eval]  generation {generation:>4} | member {i:>3} | K/D vs random {vs_r['kd']:.2f} | "
               f"K/D vs bot {vs_h['kd']:.2f} (target > 1.0) | self-play finished {sp['decisive_rate']:.2f}, "
-              f"in corners {sp['corner_share']:.2f}, stacked allies {sp['stacking']:.2f} | score {score:.2f}"
+              f"in corners {sp['corner_share']:.2f}, allies stacked {sp['stacking']:.2f}, touching {sp['touching']:.2f} | score {score:.2f}"
               + ("  <- new best_model" if improved else ""), flush=True)
 
     bot = HeuristicPolicy(env_cfg).act

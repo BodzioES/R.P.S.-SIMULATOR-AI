@@ -27,6 +27,9 @@ CORNER_DIST = 2.0  # an agent is "in a corner" when it is closer than this to tw
 # overlapping). stacking = mean number of allies stacked on a model agent per step. rps-evo-4
 # agents of one faction collapse into a single ball while chasing; the persona should lower it.
 STACK_DIST_RADII = 1.0
+# touching = centers closer than one diameter. With pushed allies (ally_max_overlap < 0.5) stacking is
+# ~0 by physics, and touching shows whether a faction still moves as one tight cluster.
+TOUCH_DIST_RADII = 2.0
 
 
 @torch.no_grad()
@@ -49,6 +52,7 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
     corner_steps = torch.zeros(G, device=device)  # model-agent steps spent in a corner
     model_steps = torch.zeros(G, device=device)
     stacked = torch.zeros(G, device=device)       # sum over steps of stacked allies of model agents
+    touching = torch.zeros(G, device=device)      # the same for allies that touch
     eye = torch.eye(N, dtype=torch.bool, device=device)
     stack_dist = STACK_DIST_RADII * env_cfg.agent_radius
 
@@ -65,8 +69,11 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
         in_corner = (torch.minimum(env.pos - env.lo, env.hi - env.pos) < CORNER_DIST).all(dim=-1)  # (G, N)
         corner_steps += (in_corner & is_model & a).sum(dim=1)
         model_steps += (is_model & a).sum(dim=1)
-        close = (torch.cdist(env.pos, env.pos) < stack_dist) & ~eye & (env.types[:, :, None] == env.types[:, None, :])
-        stacked += (close.sum(dim=-1) * (is_model & a)).sum(dim=1)
+        ally_d = torch.cdist(env.pos, env.pos).masked_fill(eye | (env.types[:, :, None] != env.types[:, None, :]),
+                                                           float("inf"))
+        mine = is_model & a
+        stacked += ((ally_d < stack_dist).sum(dim=-1) * mine).sum(dim=1)
+        touching += ((ally_d < TOUCH_DIST_RADII * env_cfg.agent_radius).sum(dim=-1) * mine).sum(dim=1)
         for col, who in ((0, is_model), (1, ~is_model)):
             kills[:, col] += (info["captures"] * (who & a)).sum(dim=1)
             deaths[:, col] += (info["converted"] & who & a).sum(dim=1)
@@ -78,7 +85,7 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
         active &= ~ended
     return {"kills": kills, "deaths": deaths, "length": length, "winner": winner, "final": final,
             "conversions": conversions, "corner_steps": corner_steps, "model_steps": model_steps,
-            "stacked": stacked}
+            "stacked": stacked, "touching": touching}
 
 
 def evaluate_vs(act, opponent_act, env_cfg, reward_cfg, games_per_type=64, device="cpu", seed=10_000):
@@ -133,4 +140,5 @@ def evaluate_self_play(act, env_cfg, reward_cfg, n_games=64, device="cpu", seed=
         "conversions": float(res["conversions"].float().mean()),
         "corner_share": float(res["corner_steps"].sum() / res["model_steps"].sum().clamp(min=1)),
         "stacking": float(res["stacked"].sum() / res["model_steps"].sum().clamp(min=1)),
+        "touching": float(res["touching"].sum() / res["model_steps"].sum().clamp(min=1)),
     }

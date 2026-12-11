@@ -180,6 +180,7 @@ python run_evolution.py --name rps-evo-4 --init-from rps-2.6
 python run_evolution.py --name rps-evo-4 --resume --generations 50     # more generations
 python run_evolution.py --name rps-evo-x                               # imitate the bot first, then evolve
 python run_evolution.py --name rps-evo-5 --init-from rps-evo-4        # add a persona per agent (see below)
+python run_evolution.py --name rps-evo-6 --init-from rps-evo-5 --ally-overlap 0.35   # + allies pushed apart
 
 # PPO: imitate the bot, then fine-tune with PPO
 python run_training.py --name rps-2.0                          # 32M game steps (~1B samples), ~25 min
@@ -267,14 +268,31 @@ get zero weights, so generation 0 plays exactly like the starting model. `evalua
 | `rps-evo-1` | evolution | 4.20 | 96 % | 12.99 | **27 %** | endless chase in self-play |
 | `rps-evo-2` | + finished games | 3.88 | 88 % | 11.04 | 95 % | **51 %** of time in corners, one quadrant |
 | `rps-evo-3` | + corner penalty | 3.09 | 85 % | 4.85 | 90 % | 65 % of games end in one quadrant |
-| **`rps-evo-4`** | + symmetric policy, from `rps-2.6` | **3.37** | **92 %** | 5.27 | 91 % | – |
+| `rps-evo-4` | + symmetric policy, from `rps-2.6` | 3.37 | 92 % | 5.27 | 91 % | allies stack (6.50) |
 | `rps-evo-5` | + agent persona, from `rps-evo-4` | 3.23 | 92 % | 6.22 | 87 % | allies still stack (5.04) |
+| **`rps-evo-6`** | + soft ally pushing (35 %), from `rps-evo-5` | **3.34** | **94 %** | 5.58 | **95 %** | – |
 
 **Persona (`rps-evo-5`).** Measured with `evaluate.py` in the same conditions, stacked allies in
 self-play dropped from 6.50 (`rps-evo-4`) to 5.04. Nothing rewarded that directly; evolution picked
 it. K/D vs the bot stayed the same (3.23 vs 3.12 in the same run of `evaluate.py`), K/D vs random
 rose from 4.64 to 6.22. The heuristic bot stacks too (4.88): a predator converts a whole touching
 group in place, and agents may overlap, so the persona alone cannot remove the balls.
+
+**Soft ally pushing** (`EnvConfig.ally_max_overlap`, `--ally-overlap`). Allies may sink into each
+other at most this share of the diameter (0.35 = 35 %); deeper overlaps are pushed apart after every
+move (3 relaxation passes, each agent moves by half of the excess overlap, capped so that a freshly
+converted stack spreads over a few steps instead of jumping). Enemies are never pushed: touching one
+is a fight. The default 1.0 means no pushing, so older models keep their physics; the value is
+stored in `config.json` and the demo replays it. `evaluate.py` adds **touching allies** (centers
+closer than one diameter), because stacking is ~0 by construction once pushing is on. `rps-evo-5`
+dropped into the new physics without training: touching allies 7.16 → 2.24, K/D vs the bot
+3.47 → 3.63, but only 78 % of self-play games finish (90 % before), so it needs retraining.
+
+`rps-evo-6` (100 generations from `rps-evo-5` in the new physics, 27 min) is the best model so far
+(`combined_score` 3.34 vs 3.12 for `rps-evo-4` and `rps-evo-5` in the same `evaluate.py`): K/D vs
+the bot 3.34 and 94 % of games won, only 5 % of self-play games hit the time limit (13 % for
+`rps-evo-5`), self-play games take 6.3 s instead of 7.7 s, and touching allies dropped to 2.07,
+the same as the heuristic bot (2.10) in the same physics.
 
 `python evaluate.py --name rps-evo-4` (game time = seconds at demo speed, 30 steps/s):
 

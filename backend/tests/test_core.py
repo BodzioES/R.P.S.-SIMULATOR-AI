@@ -3,6 +3,7 @@ import torch
 
 from app.config import EnvConfig, RewardConfig
 from app.env.core import RPSBatch, beats
+from conftest import SMALL
 
 ROCK, PAPER, SCISSORS = 0, 1, 2
 # rewards without positional penalties and shaping -> conversions are easy to check
@@ -172,3 +173,35 @@ def test_cuda_graph_matches_eager_and_cpu():
             assert torch.allclose(r.cpu(), ref_r, atol=1e-4)
             assert torch.equal(e.types.cpu(), envs[0].types)
             assert torch.allclose(e.observe().cpu(), envs[0].observe(), atol=1e-4)
+
+
+def test_allies_are_pushed_apart_but_may_overlap_softly():
+    from dataclasses import replace
+
+    cfg = replace(SMALL, ally_max_overlap=0.35)
+    min_dist = 2 * cfg.agent_radius * 0.65
+    N = cfg.num_agents
+    env = RPSBatch(cfg, RewardConfig(), n_games=1, seed=0)
+    pos = torch.full((1, N, 2), 4.0)
+    pos[0, 0::3] = torch.tensor([2.0, 2.0])  # all rocks stacked in one point
+    pos[0, 1::3] = torch.tensor([6.5, 2.0])  # all papers in another
+    pos[0, 2::3] = torch.tensor([2.0, 6.5])  # scissors
+    env.set_state(pos, torch.arange(N).remainder(3)[None])
+    for _ in range(10):
+        env.step(torch.zeros(1, N, 2))
+    p, t = env.pos[0], env.types[0]
+    d = torch.cdist(p, p) + torch.eye(N) * 100
+    same = t[:, None] == t[None, :]
+    assert d[same].min() >= min_dist - 1e-4  # stacks dissolved, allies no deeper than 35 %
+    assert d[same].min() < 2 * cfg.agent_radius  # ...but they may still overlap a bit
+
+
+def test_no_pushing_by_default():
+    env = RPSBatch(SMALL, RewardConfig(), n_games=1, seed=0)
+    N = SMALL.num_agents
+    pos = torch.full((1, N, 2), 2.0)
+    pos[0, 1::3] = 6.5
+    pos[0, 2::3] = torch.tensor([2.0, 6.5])
+    env.set_state(pos, torch.arange(N).remainder(3)[None])
+    env.step(torch.zeros(1, N, 2))
+    assert torch.allclose(env.pos[0, 0::3], torch.tensor([2.0, 2.0]))  # rocks still stacked

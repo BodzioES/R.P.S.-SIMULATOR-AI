@@ -1,0 +1,112 @@
+{
+  "format": 2,
+  "obs_version": 2,
+  "name": "rps-evo-6",
+  "created": "2026-12-11T19:07:02+00:00",
+  "env": {
+    "board_size": 16.0,
+    "agents_per_type": 10,
+    "episode_length": 400,
+    "speed": 0.5,
+    "agent_radius": 0.5,
+    "vision_radius": 6.0,
+    "vision_k": 8,
+    "ally_max_overlap": 0.35
+  },
+  "reward": {
+    "convert_bonus": 1.0,
+    "converted_penalty": 1.0,
+    "draw_penalty": 1.0,
+    "shaping_coef": 1.0,
+    "prey_weight": 1.0,
+    "predator_weight": 1.0,
+    "danger_radius": 2.5,
+    "gamma": 0.99,
+    "wall_margin": 1.0,
+    "wall_penalty": 0.003,
+    "corner_penalty": 0.005,
+    "stagnation_alpha": 0.05,
+    "stagnation_radius": 1.0,
+    "stagnation_penalty": 0.002
+  },
+  "obs_dim": 57,
+  "training": {
+    "method": "evolution",
+    "population": 32,
+    "generations": 100,
+    "games_per_member": 48,
+    "elite_frac": 0.25,
+    "sigma_init": 0.01,
+    "sigma_min": 0.002,
+    "sigma_max": 0.1,
+    "sigma_tau": 0.2,
+    "imitation_steps": 3000,
+    "imitation_lr": 0.001,
+    "init_from": "rps-evo-5",
+    "hidden": [
+      256,
+      256
+    ],
+    "symmetric": true,
+    "persona_dim": 4,
+    "eval_every": 5,
+    "eval_games_per_type": 64,
+    "device": "cuda",
+    "seed": 42
+  },
+  "results": {
+    "best_score": 3.6445086002349854,
+    "best_at_generation": 75,
+    "best_vs_random": {
+      "kd": 5.845261096954346,
+      "kd_opponent": 0.3925800323486328,
+      "kills_per_game": 15.739583969116211,
+      "share": 0.7682292461395264,
+      "win_rate": 0.0
+    },
+    "best_vs_heuristic": {
+      "kd": 3.6445086002349854,
+      "kd_opponent": 0.559990406036377,
+      "kills_per_game": 26.27083396911621,
+      "share": 0.96875,
+      "win_rate": 0.96875
+    },
+    "best_self_play": {
+      "decisive_rate": 0.9609375,
+      "mean_length": 181.171875,
+      "conversions": 64.6796875,
+      "corner_share": 0.14924536645412445,
+      "stacking": 0.3118298053741455,
+      "touching": 2.1049447059631348
+    },
+    "last_eval": {
+      "generation": 100,
+      "score": 3.4040403366088867,
+      "vs_random": {
+        "kd": 6.014028072357178,
+        "kd_opponent": 0.38706517219543457,
+        "kills_per_game": 15.630208969116211,
+        "share": 0.767708420753479,
+        "win_rate": 0.0
+      },
+      "vs_heuristic": {
+        "kd": 3.4040403366088867,
+        "kd_opponent": 0.5765124559402466,
+        "kills_per_game": 26.328125,
+        "share": 0.953125,
+        "win_rate": 0.953125
+      },
+      "self_play": {
+        "decisive_rate": 0.90625,
+        "mean_length": 197.4140625,
+        "conversions": 69.1328125,
+        "corner_share": 0.11958394199609756,
+        "stacking": 0.2719827890396118,
+        "touching": 2.307056188583374
+      }
+    },
+    "generation": 100,
+    "updated": "2026-12-11T19:34:31+00:00",
+    "finished": "2026-12-11T19:34:31+00:00"
+  }
+}

@@ -13,6 +13,9 @@ the computation itself, so on the GPU the step is "recorded" once and then repla
 call. That is why the whole state lives in fixed buffers updated in place (copy_), and the results
 of step()/observe() are overwritten by the next step (consume or copy them).
 
+Allies (same faction) may overlap at most ally_max_overlap of the diameter; deeper overlaps are
+pushed apart after every move (_push_allies). Enemies are not pushed: touching an enemy is a fight.
+
 `a` beats `b`  <=>  (a - b) % 3 == 1.
 Relation of another agent to me: (their_type - my_type) % 3
     0 -> ally, 1 -> predator (beats me), 2 -> prey (I beat it).
@@ -56,6 +59,13 @@ class RPSBatch:
         self._arange3 = torch.arange(3, device=dev)
         self._inf = torch.full((), float("inf"), device=dev)
         self._base_types = torch.arange(3, device=dev).repeat_interleave(env_cfg.agents_per_type)
+        # pushing allies: minimal distance between centers, and a fixed direction for agents standing
+        # in exactly the same point (antisymmetric: i is pushed one way, j the opposite way)
+        self._ally_min_dist = 2 * env_cfg.agent_radius * (1.0 - env_cfg.ally_max_overlap)
+        i, j = torch.meshgrid(self._arange, self._arange, indexing="ij")
+        angle = (torch.minimum(i, j) * N + torch.maximum(i, j)).float() * 2.399963  # golden angle
+        sign = torch.where(i < j, -1.0, 1.0)[..., None]
+        self._tie_dir = torch.stack([angle.cos(), angle.sin()], dim=-1) * sign  # (N, N, 2), j -> i
 
         # --- state (fixed buffers, only updated in place) ---
         self.pos = torch.zeros(G, N, 2, device=dev)
@@ -155,6 +165,8 @@ class RPSBatch:
         a = actions.clamp(-1.0, 1.0)
         a = a / torch.linalg.vector_norm(a, dim=-1, keepdim=True).clamp(min=1.0)  # length <= 1
         pos = self.pos + a * cfg.speed
+        if self._ally_min_dist > 0:
+            pos = self._push_allies(pos, self.types)
         pos = torch.where(pos < self.lo, 2 * self.lo - pos, pos)  # bounce off the walls
         pos = torch.where(pos > self.hi, 2 * self.hi - pos, pos)
         pos = pos.clamp(self.lo, self.hi)
@@ -228,6 +240,22 @@ class RPSBatch:
         self.done.copy_(self.done & ~mask)
         self.winner.copy_(torch.where(mask, -1, self.winner))
         self._ema.copy_(torch.where(m3, self.pos, self._ema))
+
+    def _push_allies(self, pos, types):
+        """Allies closer than _ally_min_dist are pushed apart: each one moves by half of the excess
+        overlap, away from the other (a few relaxation passes, as in simple soft-body physics).
+        One pass moves an agent by at most half of the minimal distance."""
+        same = (types[:, :, None] == types[:, None, :]) & ~self._eye  # (G, N, N)
+        for _ in range(3):
+            dist, diff = self._distances(pos)  # diff[g, i, j] = pos[j] - pos[i]
+            depth = (self._ally_min_dist - dist).clamp(min=0) * same
+            away = torch.where((dist > 1e-6)[..., None], -diff / dist.clamp(min=1e-6)[..., None], self._tie_dir)
+            step = 0.5 * (depth[..., None] * away).sum(dim=2)
+            # a big stack (a whole group converted in one place) spreads over a few steps, no jumps
+            cap = 0.5 * self._ally_min_dist
+            step = step * (cap / torch.linalg.vector_norm(step, dim=-1, keepdim=True).clamp(min=cap))
+            pos = pos + step
+        return pos
 
     def _counts(self, types):
         return (types[..., None] == self._arange3).sum(dim=1)
