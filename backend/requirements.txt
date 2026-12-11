@@ -1,7 +1,5 @@
-pytest
-fastapi
-uvicorn[standard]
-stable-baselines3>=2.3
-torch
-gymnasium
-tensorboard
+# Demo server (Docker). The image installs the CPU build of torch (see Dockerfile).
+# Local GPU training: requirements-train.txt
+torch==2.11.0
+fastapi==0.141.1
+uvicorn[standard]==0.52.4

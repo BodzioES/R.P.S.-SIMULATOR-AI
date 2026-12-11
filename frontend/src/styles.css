@@ -199,6 +199,60 @@ h1 {
   gap: 20px;
 }
 
+.board-column {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.speed-control {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.speed-buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.speed-label {
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.speed-control button {
+  padding: 6px 14px;
+  font-size: 13px;
+  font-family: 'JetBrains Mono', monospace;
+  border: 1px solid rgba(255, 255, 255, 0.04);
+  border-radius: 10px;
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.speed-control button:hover:not(:disabled) {
+  color: var(--text-primary);
+  box-shadow: 0 0 12px var(--accent-glow);
+}
+
+.speed-control button.active {
+  color: var(--text-primary);
+  border-color: var(--accent);
+  box-shadow: 0 0 12px var(--accent-glow);
+}
+
+.speed-control button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .board {
   background: #0a0a0c;
   border: 1px solid rgba(255, 255, 255, 0.04);
@@ -286,32 +340,13 @@ h1 {
   margin-bottom: 12px;
 }
 
-.progress-section {
-  margin-bottom: 16px;
-}
-
-.progress-label {
+.step-counter {
   display: flex;
   justify-content: space-between;
-  font-size: 12px;
   font-family: 'JetBrains Mono', monospace;
+  font-size: 13px;
   color: var(--text-muted);
-  margin-bottom: 6px;
-}
-
-.progress-bar {
-  height: 6px;
-  background: rgba(255, 255, 255, 0.04);
-  border-radius: 3px;
-  overflow: hidden;
-}
-
-.progress-fill {
-  height: 100%;
-  background: linear-gradient(90deg, var(--accent), #a78bfa);
-  border-radius: 3px;
-  transition: width 0.3s ease;
-  box-shadow: 0 0 8px var(--accent-glow);
+  margin-bottom: 12px;
 }
 
 .faction-counts {
@@ -406,6 +441,11 @@ h1 {
     flex-direction: column;
   }
 
+  .board-column {
+    width: 100%;
+    max-width: 700px;
+  }
+
   .board {
     width: 100%;
     max-width: 700px;
@@ -434,4 +474,19 @@ h1 {
   .faction-counts {
     flex-direction: column;
   }
+}
+
+.controls button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.error-bar {
+  margin: 0 0 16px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  color: #fca5a5;
+  font-size: 13px;
 }

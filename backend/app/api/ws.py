@@ -1,18 +1,10 @@
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket
 
-from ..sim.state import manager
+from ..sim.sessions import handle_connection
 
 ws_router = APIRouter()
 
 
 @ws_router.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket):
-    await websocket.accept()
-    manager.clients.add(websocket)
-    try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        pass
-    finally:
-        manager.clients.discard(websocket)
+    await handle_connection(websocket)

@@ -1,10 +1,14 @@
 .idea/
 .venv/
 __pycache__/
+.pytest_cache/
 node_modules/
 frontend/dist/
-checkpoints/*
-!checkpoints/model.zip
-!checkpoints/best/
-!checkpoints/vecnorm_stats.pkl
+# TensorBoard logs (large, local)
+backend/runs/
 runs/
+# checkpoints ARE committed (backend/checkpoints/<run>/ with config.json + *.pt),
+# because the VPS deploy does a git pull and the server loads the model from them
+# optimizer / population state for --resume: needed only locally, the server does not use it
+backend/checkpoints/*/train_state.pt
+backend/checkpoints/*/population.pt
