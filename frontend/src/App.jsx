@@ -7,6 +7,8 @@ import SpeedControl from "./components/SpeedControl.jsx";
 import StatsPanel from "./components/StatsPanel.jsx";
 import { useWebSocket } from "./hooks/useWebSocket.js";
 
+const CHART_REFRESH_MS = 200;
+
 export default function App() {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const { latest, hello, error, connected, historyRef, send } = useWebSocket(
@@ -20,6 +22,14 @@ export default function App() {
   }, [hello, model]);
 
   const modelInfo = models.find((m) => m.name === model);
+
+  // The chart is an SVG with up to 3 x 400 points: redrawing it on every state (30/s) cost a lot of
+  // CPU. It now picks up the history at most CHART_REFRESH_MS apart (PopulationChart is memoized).
+  const [chartData, setChartData] = useState([]);
+  useEffect(() => {
+    const id = setInterval(() => setChartData(historyRef.current), CHART_REFRESH_MS);
+    return () => clearInterval(id);
+  }, [historyRef]);
 
   return (
     <div className="app">
@@ -50,7 +60,7 @@ export default function App() {
         <div className="side">
           <StatsPanel snapshot={latest} />
           <h2>Populations</h2>
-          <PopulationChart history={historyRef.current} />
+          <PopulationChart history={chartData} />
           <div className="info">
             <p><strong>policy</strong><span>{latest?.policy ?? "-"}</span></p>
             <p>

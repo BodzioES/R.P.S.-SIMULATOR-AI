@@ -1,3 +1,4 @@
+import { memo } from "react";
 import {
   Area,
   AreaChart,
@@ -30,7 +31,8 @@ const CustomTooltip = ({ active, payload, label }) => {
   );
 };
 
-export default function PopulationChart({ history }) {
+// memo: re-rendered only when App hands over a new history (a few times per second), not on every state
+export default memo(function PopulationChart({ history }) {
   return (
     <ResponsiveContainer width="100%" height={300}>
       <AreaChart data={history}>
@@ -90,4 +92,4 @@ export default function PopulationChart({ history }) {
       </AreaChart>
     </ResponsiveContainer>
   );
-}
+});

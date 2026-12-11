@@ -13,35 +13,54 @@ const TYPE_INFO = [
 // one step late (33 ms at 1x), in exchange for no visible jumps between steps.
 const MAX_INTERVAL_MS = 500; // longer gaps (pause, reconnect) are not interpolated
 
-function draw(ctx, size, snapshot, prev, t) {
-  ctx.clearRect(0, 0, size, size);
-  if (!snapshot) return;
+// Every agent type is drawn once into a small offscreen canvas (glow, circle, emoji) and the frame
+// only copies these sprites. Drawing shadowBlur and emoji text for 30 agents on every display frame
+// kept an integrated GPU at ~90 %. The sprites are rebuilt only when the agent size changes.
+const GLOW_BLUR = 8;
+const sprites = { radiusPx: null, images: [] };
 
-  // board and agent size come from the server (from the model's config.json)
-  const cell = size / snapshot.board_size;
-  const radiusPx = snapshot.agent_radius * cell;
+function getSprites(radiusPx) {
+  if (sprites.radiusPx === radiusPx) return sprites.images;
+  const half = Math.ceil(radiusPx + 2 * GLOW_BLUR); // room for the glow around the circle
   const fontSize = Math.max(10, Math.floor(radiusPx * 1.6));
-  ctx.font = `${fontSize}px serif`;
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-
-  snapshot.agents.forEach(([x, y, type], i) => {
-    const from = prev ? prev.agents[i] : null;
-    const cx = (from ? from[0] + (x - from[0]) * t : x) * cell;
-    const cy = (from ? from[1] + (y - from[1]) * t : y) * cell;
-    const info = TYPE_INFO[type];
-
+  sprites.images = TYPE_INFO.map((info) => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 2 * half;
+    const ctx = c.getContext("2d");
     ctx.shadowColor = info.glow;
-    ctx.shadowBlur = 8;
+    ctx.shadowBlur = GLOW_BLUR;
     ctx.beginPath();
-    ctx.arc(cx, cy, radiusPx, 0, Math.PI * 2);
+    ctx.arc(half, half, radiusPx, 0, Math.PI * 2);
     ctx.fillStyle = info.color + "33";
     ctx.fill();
     ctx.strokeStyle = info.color + "26";
     ctx.lineWidth = 1;
     ctx.stroke();
     ctx.shadowBlur = 0;
-    ctx.fillText(info.emoji, cx, cy);
+    ctx.font = `${fontSize}px serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(info.emoji, half, half);
+    return { canvas: c, half };
+  });
+  sprites.radiusPx = radiusPx;
+  return sprites.images;
+}
+
+function draw(ctx, size, snapshot, prev, t) {
+  ctx.clearRect(0, 0, size, size);
+  if (!snapshot) return;
+
+  // board and agent size come from the server (from the model's config.json)
+  const cell = size / snapshot.board_size;
+  const images = getSprites(snapshot.agent_radius * cell);
+
+  snapshot.agents.forEach(([x, y, type], i) => {
+    const from = prev ? prev.agents[i] : null;
+    const cx = (from ? from[0] + (x - from[0]) * t : x) * cell;
+    const cy = (from ? from[1] + (y - from[1]) * t : y) * cell;
+    const { canvas, half } = images[type];
+    ctx.drawImage(canvas, cx - half, cy - half);
   });
 }
 
@@ -78,10 +97,16 @@ export default function Board({ snapshot }) {
     const canvas = canvasRef.current;
     const ctx = canvas.getContext("2d");
     let raf;
+    const drawn = { curr: undefined, t: -1 };
     const loop = () => {
       const f = frames.current;
       const t = Math.min(1, (performance.now() - f.arrived) / Math.max(f.interval, 1));
-      draw(ctx, canvas.width, f.curr, f.prev, t);
+      // nothing moved since the last frame (paused, or waiting for the next state): skip the redraw
+      if (f.curr !== drawn.curr || t !== drawn.t) {
+        draw(ctx, canvas.width, f.curr, f.prev, t);
+        drawn.curr = f.curr;
+        drawn.t = t;
+      }
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);

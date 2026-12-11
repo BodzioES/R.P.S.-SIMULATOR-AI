@@ -12,12 +12,19 @@ import threading
 import time
 from pathlib import Path
 
+import torch
 from fastapi import WebSocket, WebSocketDisconnect
 
 from ..ai.bots import HeuristicPolicy
 from ..ai.policies import CheckpointError, RandomPolicy, TrainedPolicy, list_runs
 from ..config import DEMO_TICK_SECONDS, EnvConfig
 from ..env.core import RPSBatch
+
+# A demo step is tiny (one game, 30 agents) and runs 30 times per second. With PyTorch's default of
+# one thread per core, the idle threads spin between steps: one open demo took ~41 % of a 16-core
+# CPU. One thread does a step in ~3 ms (of the 33 ms available) at ~1 % CPU. Training runs in its
+# own process and is not affected.
+torch.set_num_threads(1)
 
 CHECKPOINTS_DIR = Path(os.getenv("RPS_CHECKPOINTS_DIR", Path(__file__).resolve().parents[2] / "checkpoints"))
 MAX_SESSIONS = int(os.getenv("RPS_MAX_SESSIONS", "30"))
