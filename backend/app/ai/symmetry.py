@@ -78,9 +78,9 @@ def _vec(v, swap, sx, sy):
     return v * v.new_tensor([sx, sy])
 
 
-def transform_obs(obs, swap: bool, sx: float, sy: float, persona_dim: int = 0):
+def transform_obs(obs, swap: bool, sx: float, sy: float):
     """Observation (..., D) of an agent on the board transformed by g."""
-    perm, sign = _signed_perm(obs.shape[-1], swap, sx, sy, persona_dim)
+    perm, sign = _signed_perm(obs.shape[-1], swap, sx, sy)
     return obs[..., perm] * obs.new_tensor(sign)
 
 
