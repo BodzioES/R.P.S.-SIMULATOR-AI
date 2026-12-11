@@ -23,6 +23,12 @@ evaluations. Every eval_every generations the best member (by that mean) gets th
 as in PPO, and is saved as best_model.pt when it beats the best score so far.
 
 By default the policy is board-symmetric (app/ai/symmetry.py).
+
+Persona (persona_dim > 0, app/ai/model.py): every agent index has its own vector of a few numbers
+appended to its observation, and each member evolves its own table of them together with the
+weights. Agents then no longer act identically in identical situations (rps-evo-4 agents of one
+faction stacked into a single ball). Starting from a model without a persona, the new inputs get
+zero weights, so generation 0 plays exactly like the starting model.
 """
 import copy
 import json
@@ -59,6 +65,7 @@ class EvolutionConfig:
     init_from: str = ""              # or start from another run's best_model.pt
     hidden: tuple = (256, 256)
     symmetric: bool = True           # move averaged over the 8 board rotations/reflections
+    persona_dim: int = 4             # numbers per agent persona (0 = none, as in rps-evo-1..4)
     eval_every: int = 5              # generations between full evaluations
     eval_games_per_type: int = 64
     device: str = "auto"
@@ -66,17 +73,21 @@ class EvolutionConfig:
 
 
 class Population:
-    """P copies of the actor stored as stacked weights: Linear(i) -> W (P, out, in), b (P, out)."""
+    """P copies of the actor stored as stacked weights: Linear(i) -> W (P, out, in), b (P, out),
+    plus the persona tables (P, N, persona_dim) when the base model has a persona."""
 
     def __init__(self, base: ActorCritic, size: int, symmetric: bool = False, fast: bool = False):
         self.symmetric, self.fast = symmetric, fast
         linears = [m for m in base.actor if isinstance(m, torch.nn.Linear)]
         self.W = [m.weight.detach().unsqueeze(0).repeat(size, 1, 1).contiguous() for m in linears]
         self.b = [m.bias.detach().unsqueeze(0).repeat(size, 1).contiguous() for m in linears]
+        self.persona_dim = base.persona_dim
+        self.persona = (base.persona.detach().unsqueeze(0).repeat(size, 1, 1).contiguous()
+                        if base.persona_dim else None)
         self.size = size
 
     def params(self):
-        return self.W + self.b
+        return self.W + self.b + ([self.persona] if self.persona_dim else [])
 
     @torch.no_grad()
     def forward(self, obs):
@@ -96,14 +107,20 @@ class Population:
     @torch.no_grad()
     def act(self, flat):
         """flat (P * X, D), consecutive blocks of X rows belong to consecutive members -> move (P * X, 2)."""
-        P, D = self.size, flat.shape[-1]
+        P = self.size
+        if self.persona_dim:  # rows of member p: blocks of N agents -> append that member's persona
+            N = self.persona.shape[1]
+            x = flat.view(P, -1, N, flat.shape[-1])
+            pers = self.persona[:, None].to(flat.dtype).expand(P, x.shape[1], N, self.persona_dim)
+            flat = torch.cat([x, pers], dim=-1).reshape(-1, x.shape[-1] + self.persona_dim)
+        D = flat.shape[-1]
         if not self.symmetric:
             return self.forward(flat.view(P, -1, D)).reshape(-1, 2)
 
         def batched(o8):  # (P*X, 8, D) -> (P*X, 8, 2): one product per member for all 8 versions
             return self.forward(o8.reshape(P, -1, D)).reshape(-1, 8, 2)
 
-        return symmetrize(batched, flat)
+        return symmetrize(batched, flat, self.persona_dim)
 
     @torch.no_grad()
     def copy_and_mutate(self, child_idx, parent_idx, sigma, gen):
@@ -120,13 +137,16 @@ class Population:
             for m, W, b in zip(linears, self.W, self.b):
                 m.weight.copy_(W[i])
                 m.bias.copy_(b[i])
+            if self.persona_dim:
+                model.persona.copy_(self.persona[i])
         return model
 
     def state(self):
-        return {"W": self.W, "b": self.b}
+        return {"W": self.W, "b": self.b, "persona": self.persona}
 
     def load_state(self, state):
         self.W, self.b = list(state["W"]), list(state["b"])
+        self.persona = state.get("persona")
 
 
 def evaluate_population(pop: Population, opponent_act, env_cfg, reward_cfg, games_per_member, device, seed):
@@ -190,11 +210,23 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
     if resume:
         base = ActorCritic.load(run_dir / "model.pt", device)
         ecfg.symmetric = bool(data["training"].get("symmetric", False))  # as in the existing run
+        ecfg.persona_dim = base.persona_dim
     elif ecfg.init_from:
         base = ActorCritic.load(Path(checkpoints_dir) / ecfg.init_from / "best_model.pt", device)
+        if base.persona_dim not in (0, ecfg.persona_dim):
+            raise ValueError(f"{ecfg.init_from} has persona_dim {base.persona_dim}, requested {ecfg.persona_dim}")
     else:
         base = ActorCritic(D, list(ecfg.hidden)).to(device)
     base.symmetric = ecfg.symmetric
+
+    def attach_persona(model):
+        if ecfg.persona_dim and not model.persona_dim:
+            model = model.with_persona(ecfg.persona_dim, env_cfg.num_agents, seed=ecfg.seed + 7)
+        return model
+
+    # imitation (below) trains the plain actor, so without imitation the persona is added right away
+    if resume or ecfg.init_from or ecfg.imitation_steps <= 0:
+        base = attach_persona(base)
     pop = Population(base, P, ecfg.symmetric, fast=True)
     sigma = torch.full((P,), ecfg.sigma_init, device=device)
     fit_sum = torch.zeros(P, device=device)   # sum of evaluations (for the mean)
@@ -227,13 +259,14 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
     print(f"Device: {device}" + (f" ({torch.cuda.get_device_name(device)})" if device.type == "cuda" else ""))
     print(f"Evolution: population {P}, elites {n_elite}, {ecfg.games_per_member} games per member "
           f"= {P * ecfg.games_per_member} games per generation, symmetric policy: "
-          f"{'yes' if ecfg.symmetric else 'no'}\n")
+          f"{'yes' if ecfg.symmetric else 'no'}, persona: {ecfg.persona_dim or 'none'}\n")
 
     if not resume and not ecfg.init_from and ecfg.imitation_steps > 0:
         print(f"Imitating the bot: {ecfg.imitation_steps} supervised steps...")
         history = pretrain_from_bot(base, env_cfg, reward_cfg, device, ecfg.imitation_steps,
                                     lr=ecfg.imitation_lr, seed=ecfg.seed + 3)
         writer.update_results(imitation={"steps": ecfg.imitation_steps, "loss": history})
+        base = attach_persona(base)
         pop = Population(base, P, ecfg.symmetric, fast=True)
         print()
     if not resume:
@@ -269,7 +302,7 @@ def evolve(run_name: str, env_cfg: EnvConfig = EnvConfig(), reward_cfg: RewardCo
                     tb.add_scalar(f"eval/{prefix}_{k}", v, generation)
         print(f"[eval]  generation {generation:>4} | member {i:>3} | K/D vs random {vs_r['kd']:.2f} | "
               f"K/D vs bot {vs_h['kd']:.2f} (target > 1.0) | self-play finished {sp['decisive_rate']:.2f}, "
-              f"in corners {sp['corner_share']:.2f} | score {score:.2f}"
+              f"in corners {sp['corner_share']:.2f}, stacked allies {sp['stacking']:.2f} | score {score:.2f}"
               + ("  <- new best_model" if improved else ""), flush=True)
 
     bot = HeuristicPolicy(env_cfg).act

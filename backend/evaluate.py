@@ -4,8 +4,9 @@
   python evaluate.py --name rps-evo-4 --games 500
 
 Prints, for the model vs random players, vs the heuristic bot and in self-play: K/D, wins / losses /
-time limits (overall and per faction played), which faction wins self-play, and how long the games
-last in seconds at demo speed (one step per DEMO_TICK_SECONDS).
+time limits (overall and per faction played), which faction wins self-play, how many allies stack
+on top of each agent (stacked allies, lower = more spread out), and how long the games last in
+seconds at demo speed (one step per DEMO_TICK_SECONDS).
 """
 import argparse
 import sys
@@ -46,8 +47,10 @@ def self_play_report(label, act, env, rew, n_games, device, seed):
     w = res["winner"]
     winners = "  ".join(f"{TYPE_NAMES[f]} {(w == f).float().mean():4.0%}" for f in range(3))
     corner = float(res["corner_steps"].sum() / res["model_steps"].sum().clamp(min=1))
+    stacking = float(res["stacked"].sum() / res["model_steps"].sum().clamp(min=1))
     print(f"{label:<17}: winner {winners}  none (time limit) {(w < 0).float().mean():4.0%} | "
-          f"conversions {res['conversions'].float().mean():4.1f} | in corners {corner:.2f} | game {seconds(res)}")
+          f"conversions {res['conversions'].float().mean():4.1f} | in corners {corner:.2f} | "
+          f"stacked allies {stacking:.2f} | game {seconds(res)}")
     return float((w >= 0).float().mean()), corner
 
 

@@ -39,7 +39,25 @@ def test_evolution_writes_loadable_checkpoint_and_resumes(tmp_path):
                                                          eval_games_per_type=2, device="cpu", population=4),
            checkpoints_dir=tmp_path, log_dir=tmp_path / "runs", resume=True)
     assert json.loads((run / "config.json").read_text())["results"]["generation"] == 3
-    assert TrainedPolicy(run).act(torch.zeros(2, SMALL.obs_dim)).shape == (2, 2)
+    policy = TrainedPolicy(run)
+    assert policy.model.persona_dim == EvolutionConfig().persona_dim  # persona on by default
+    assert policy.act(torch.zeros(SMALL.num_agents, SMALL.obs_dim)).shape == (SMALL.num_agents, 2)
+
+
+def test_init_from_model_without_persona_starts_identical(tmp_path):
+    """--init-from an old model: the persona is added with zero weights, so the play is unchanged."""
+    from app.ai.evaluate import evaluate_self_play
+
+    ecfg = EvolutionConfig(population=2, generations=1, games_per_member=3, imitation_steps=0, eval_every=1,
+                           eval_games_per_type=2, hidden=(16, 16), device="cpu", persona_dim=0)
+    evolve("old", SMALL, RewardConfig(), ecfg, checkpoints_dir=tmp_path, log_dir=tmp_path / "runs")
+    old = ActorCritic.load(tmp_path / "old" / "best_model.pt")
+    new = old.with_persona(4, SMALL.num_agents)
+    assert old.persona_dim == 0 and new.persona_dim == 4
+    obs = torch.randn(5 * SMALL.num_agents, SMALL.obs_dim)
+    assert torch.allclose(old.act(obs), new.act(obs), atol=1e-6)
+    sp = evaluate_self_play(new.act, SMALL, RewardConfig(), 4)
+    assert sp["stacking"] >= 0
 
 
 def test_population_fitness_matches_combined_score():

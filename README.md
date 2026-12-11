@@ -179,6 +179,7 @@ cd backend
 python run_evolution.py --name rps-evo-4 --init-from rps-2.6
 python run_evolution.py --name rps-evo-4 --resume --generations 50     # more generations
 python run_evolution.py --name rps-evo-x                               # imitate the bot first, then evolve
+python run_evolution.py --name rps-evo-5 --init-from rps-evo-4        # add a persona per agent (see below)
 
 # PPO: imitate the bot, then fine-tune with PPO
 python run_training.py --name rps-2.0                          # 32M game steps (~1B samples), ~25 min
@@ -243,6 +244,19 @@ observations, maps each move back to the board frame and averages them (directio
 speed = mean speed). The policy is then equivariant by construction: a rotated situation gives a
 rotated move, and no corner can be preferred. Each transform is a signed permutation of the
 57-number observation, applied with a single `gather`. The `symmetric` flag is stored in `model.pt`.
+
+**Agent persona** (`--persona`, default 4; `app/ai/model.py`). In `rps-evo-4` the agents of one
+faction collapse into a single ball while chasing (on average 6.4 allies stacked on every agent).
+With one shared network, two agents in the same spot get the same observation and make the same
+move, so once stacked they stay stacked forever. Now every agent index (0–29) has its own vector of
+4 numbers appended to its observation. The network stays shared, but agents in the same situation
+can act differently (flank, go straight, hang back). Each population member evolves its own
+persona table together with the weights; nothing rewards spreading out directly, it survives only
+if it raises the score. The first persona number is the *handedness*: it flips sign under mirror
+reflections, so the symmetric policy can still have left- and right-flankers. A converted agent
+keeps its persona. Starting from a model without a persona (`--init-from rps-evo-4`) the new inputs
+get zero weights, so generation 0 plays exactly like the starting model. `evaluate.py` reports
+**stacked allies** (allies whose centers are closer than one agent radius; lower = more spread out).
 
 ### Results
 

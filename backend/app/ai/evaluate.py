@@ -23,6 +23,10 @@ from .bots import HeuristicPolicy
 from .policies import RandomPolicy
 
 CORNER_DIST = 2.0  # an agent is "in a corner" when it is closer than this to two walls at once
+# Two allies are "stacked" when their centers are closer than one agent radius (more than half
+# overlapping). stacking = mean number of allies stacked on a model agent per step. rps-evo-4
+# agents of one faction collapse into a single ball while chasing; the persona should lower it.
+STACK_DIST_RADII = 1.0
 
 
 @torch.no_grad()
@@ -44,6 +48,9 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
     conversions = torch.zeros(G, dtype=torch.long, device=device)
     corner_steps = torch.zeros(G, device=device)  # model-agent steps spent in a corner
     model_steps = torch.zeros(G, device=device)
+    stacked = torch.zeros(G, device=device)       # sum over steps of stacked allies of model agents
+    eye = torch.eye(N, dtype=torch.bool, device=device)
+    stack_dist = STACK_DIST_RADII * env_cfg.agent_radius
 
     max_steps = env_cfg.episode_length if env_cfg.episode_length > 0 else 1000
     for _ in range(max_steps):  # fixed number of steps -> no GPU synchronization inside the loop
@@ -58,6 +65,8 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
         in_corner = (torch.minimum(env.pos - env.lo, env.hi - env.pos) < CORNER_DIST).all(dim=-1)  # (G, N)
         corner_steps += (in_corner & is_model & a).sum(dim=1)
         model_steps += (is_model & a).sum(dim=1)
+        close = (torch.cdist(env.pos, env.pos) < stack_dist) & ~eye & (env.types[:, :, None] == env.types[:, None, :])
+        stacked += (close.sum(dim=-1) * (is_model & a)).sum(dim=1)
         for col, who in ((0, is_model), (1, ~is_model)):
             kills[:, col] += (info["captures"] * (who & a)).sum(dim=1)
             deaths[:, col] += (info["converted"] & who & a).sum(dim=1)
@@ -68,7 +77,8 @@ def play(act, opponent_act, env_cfg: EnvConfig, reward_cfg: RewardConfig, model_
         conversions = torch.where(ended, env.total_conversions, conversions)
         active &= ~ended
     return {"kills": kills, "deaths": deaths, "length": length, "winner": winner, "final": final,
-            "conversions": conversions, "corner_steps": corner_steps, "model_steps": model_steps}
+            "conversions": conversions, "corner_steps": corner_steps, "model_steps": model_steps,
+            "stacked": stacked}
 
 
 def evaluate_vs(act, opponent_act, env_cfg, reward_cfg, games_per_type=64, device="cpu", seed=10_000):
@@ -122,4 +132,5 @@ def evaluate_self_play(act, env_cfg, reward_cfg, n_games=64, device="cpu", seed=
         "mean_length": float(res["length"].float().mean()),
         "conversions": float(res["conversions"].float().mean()),
         "corner_share": float(res["corner_steps"].sum() / res["model_steps"].sum().clamp(min=1)),
+        "stacking": float(res["stacked"].sum() / res["model_steps"].sum().clamp(min=1)),
     }
