@@ -25,6 +25,10 @@ they form a *cluster*. If a cluster holds exactly two types, the winning type co
 (Rock → Scissors → Paper → Rock). A cluster with all three types is a stalemate. The total number
 of agents never changes. A game ends when one type owns everyone, or as a draw after `episode_length` steps.
 
+Agents are soft balls: two allies may sink into each other at most 35 % of the diameter, deeper
+overlaps are pushed apart (`EnvConfig.ally_max_overlap`, see *Soft ally pushing* below). Enemies
+are never pushed, because touching an enemy is a fight.
+
 The whole simulation is a set of tensors of shape `(games, agents, ...)` (`app/env/core.py`).
 Each step computes **one distance matrix per game**, and collisions, observations and rewards all
 reuse it. The same code runs **thousands of games at once on the GPU** during training and
@@ -54,6 +58,9 @@ Observation per agent (`obs_dim = 5·K + 17`, with K = 8 → 57 numbers, all in 
 | How many allies / prey / predators are in view | 3 |
 | Radar to the nearest prey and the nearest predator (dx, dy, exists) | 6 |
 | Episode time fraction | 1 |
+
+Evolved models since `rps-evo-5` also append a 4-number **persona** of the agent to its
+observation (see *Agent persona* below), so agents in the same spot can still act differently.
 
 ### Reward design
 
@@ -175,12 +182,12 @@ Two trainers share the simulation, the network and the evaluation:
 
 ```powershell
 cd backend
-# evolution (the current model): start from a PPO model, 100 generations, ~20 min on an RTX 5090
-python run_evolution.py --name rps-evo-4 --init-from rps-2.6
-python run_evolution.py --name rps-evo-4 --resume --generations 50     # more generations
-python run_evolution.py --name rps-evo-x                               # imitate the bot first, then evolve
-python run_evolution.py --name rps-evo-5 --init-from rps-evo-4        # add a persona per agent (see below)
+# evolution, the path to the current model rps-evo-6 (100 generations each, ~20-27 min on an RTX 5090)
+python run_evolution.py --name rps-evo-4 --init-from rps-2.6 --persona 0   # symmetric policy, from a PPO model
+python run_evolution.py --name rps-evo-5 --init-from rps-evo-4             # + a persona per agent (default 4)
 python run_evolution.py --name rps-evo-6 --init-from rps-evo-5 --ally-overlap 0.35   # + allies pushed apart
+python run_evolution.py --name rps-evo-6 --resume --generations 50         # more generations
+python run_evolution.py --name rps-evo-x                                   # imitate the bot first, then evolve
 
 # PPO: imitate the bot, then fine-tune with PPO
 python run_training.py --name rps-2.0                          # 32M game steps (~1B samples), ~25 min
@@ -189,7 +196,7 @@ python run_training.py --name rps-2.0 --resume --steps 16000000   # continue tra
 python run_training.py --name rps-2.7 --steps 4000000 --opponent-mix 0 0 1   # PPO vs the bot only
 
 tensorboard --logdir runs                                      # live charts (evo/*, eval/*, train/*)
-python evaluate.py --name rps-evo-4                            # full statistics, see below
+python evaluate.py --name rps-evo-6                            # full statistics, see below
 ```
 
 **Units.** A *game step* moves every agent of one game once. Every agent is one training sample,
@@ -294,16 +301,17 @@ the bot 3.34 and 94 % of games won, only 5 % of self-play games hit the time lim
 `rps-evo-5`), self-play games take 6.3 s instead of 7.7 s, and touching allies dropped to 2.07,
 the same as the heuristic bot (2.10) in the same physics.
 
-`python evaluate.py --name rps-evo-4` (game time = seconds at demo speed, 30 steps/s):
+`python evaluate.py --name rps-evo-6` (game time = seconds at demo speed, 30 steps/s; bots play in
+the model's physics; allies stacked / touching = per agent, see above):
 
 ```
-Model vs random  : K/D  4.64 | win   1%, loss   1%, time limit  99% | win as ROCK   0%  PAPER   2%  SCISSORS   0% | game 13.2 s
-Model vs bot     : K/D  3.31 | win  92%, loss   8%, time limit   0% | win as ROCK  89%  PAPER  93%  SCISSORS  95% | game  4.1 s
-Bot vs random    : K/D  4.39 | win   0%, loss   0%, time limit 100% | win as ROCK   0%  PAPER   0%  SCISSORS   0% | game 13.3 s
+Model vs random  : K/D  5.58 | win   1%, loss   0%, time limit  99% | win as ROCK   1%  PAPER   1%  SCISSORS   0% | game 13.2 s
+Model vs bot     : K/D  3.34 | win  94%, loss   5%, time limit   0% | win as ROCK  94%  PAPER  94%  SCISSORS  94% | game  3.0 s
+Bot vs random    : K/D  4.56 | win   0%, loss   0%, time limit 100% | win as ROCK   0%  PAPER   0%  SCISSORS   0% | game 13.3 s
 
-Model self-play  : winner ROCK  25%  PAPER  32%  SCISSORS  33%  none (time limit)  10% | in corners 0.19 | game  7.5 s
-Bot self-play    : winner ROCK  28%  PAPER  35%  SCISSORS  36%  none (time limit)   0% | in corners 0.14 | game  4.3 s
-Random self-play : winner ROCK   8%  PAPER   8%  SCISSORS   7%  none (time limit)  77% | in corners 0.07 | game 12.6 s
+Model self-play  : winner ROCK  32%  PAPER  32%  SCISSORS  31%  none (time limit)   5% | in corners 0.15 | allies stacked 0.26, touching 2.07 | game  6.3 s
+Bot self-play    : winner ROCK  33%  PAPER  33%  SCISSORS  34%  none (time limit)   0% | in corners 0.09 | allies stacked 0.04, touching 2.10 | game  3.6 s
+Random self-play : winner ROCK  10%  PAPER   9%  SCISSORS   9%  none (time limit)  73% | in corners 0.07 | allies stacked 0.00, touching 0.31 | game 12.4 s
 ```
 
 Against random players nobody wins: random agents scatter over the whole board, and nobody can
@@ -332,9 +340,10 @@ Nothing goes back to the CPU during training except a few numbers for the logs.
 Measured on an RTX 5090 Laptop: **~0.7M samples/s** end-to-end with the current settings (~2M/s with
 the larger iterations, at the cost of far fewer updates). The old CPU + SB3 setup did ~15k/s.
 
-* **Fixed conditions.** Board 16×16, 10 agents per type, speed 0.5, vision 6, 400 steps per game
-  (`EnvConfig` in `app/config.py`, overridable with CLI flags). `--resume` always continues with
-  the conditions stored in the checkpoint.
+* **Fixed conditions.** Board 16×16, 10 agents per type, speed 0.5, vision 6, 400 steps per game,
+  allies may overlap 35 % since `rps-evo-6` (`EnvConfig` in `app/config.py`, overridable with CLI
+  flags). `--init-from` takes the conditions of the starting run, `--ally-overlap` can change them
+  for the new run. `--resume` always continues with the conditions stored in the checkpoint.
 * **Time limit.** The agent sees the remaining time in its observation, so the 400-step limit is
   part of the game and is treated as a normal episode end.
 
@@ -385,7 +394,30 @@ What to watch in TensorBoard: `eval/vs_heuristic_kd` (target: above 1.0), `eval/
   are whitelisted and rate-limited per session, and a session auto-pauses after 15 min without
   input. Nginx caps each IP at 4 WebSockets and 5 REST requests/s. Model inference and the
   simulation run in worker threads, so one session never blocks the others. The server only needs
-  the CPU build of PyTorch, and one demo step takes ~2 ms.
+  the CPU build of PyTorch, and one demo step takes ~3 ms.
+
+### Why the demo is light on the CPU and the GPU
+
+Watching one demo used to put a 16-core laptop CPU and its integrated GPU at ~90 %. Three causes,
+three fixes (each one measured or visible in the Task Manager):
+
+1. **PyTorch on one thread** (`app/sim/sessions.py`). PyTorch starts one thread per core by default.
+   A demo step is tiny (one game, 30 agents) and comes every 33 ms, so the threads finish in a
+   fraction of a millisecond and then *spin* waiting for the next job instead of sleeping. With
+   steps every 33 ms they never fell asleep: one open demo took **~41 % of the whole CPU**. On one
+   thread a step still takes only ~3 ms of the 33 ms available, and the demo takes **~1 %**.
+   Training runs in its own process and keeps all cores and the GPU.
+2. **The population chart refreshes 5×/s, not 30×/s** (`App.jsx`, `PopulationChart.jsx`). It is an
+   SVG with three smoothed areas of up to 400 points, and it was rebuilt on every server state.
+   Now it picks up the history every 200 ms and is memoized, so the 30 states/s do not touch it.
+   The eye cannot tell the difference.
+3. **Agents are pre-rendered sprites** (`Board.jsx`). The board is redrawn on every display frame
+   (60–144/s) for the smooth interpolation, and every agent was drawn with a Gaussian `shadowBlur`
+   glow and an emoji rendered as text, which is expensive on an integrated GPU. Now each of the
+   3 agent types is drawn once into a small offscreen canvas and a frame only copies 30 sprites
+   (`drawImage`). The sprites are rebuilt only when the agent size changes (another board), and a
+   frame is skipped completely when nothing moved since the last one (paused, or the interpolation
+   already reached the latest state). The picture looks the same.
 
 Deploying a new model: train it, commit `backend/checkpoints/<name>/`, push. The newest valid
 checkpoint becomes the default.
@@ -394,8 +426,11 @@ checkpoint becomes the default.
 
 ## 7. Roadmap
 
-* **Faster self-play games.** `rps-evo-4` beats the bot 92 % of the time, but its self-play games
-  last longer than the bot's (7.5 s vs 4.3 s) and 10 % of them hit the time limit.
+* **Faster self-play games.** Better since `rps-evo-6` (6.3 s, 5 % hit the time limit, was 7.5 s
+  and 10 % for `rps-evo-4`), but still slower than the bot's 3.6 s.
+* **Real cooperation.** The persona lets agents differ, and the soft pushing keeps them apart, but
+  nothing yet shows deliberate encircling of prey. Next steps to try: a larger persona, or a small
+  separate network per agent on top of the shared one.
 * **v3: three separate networks (one per faction), trained against each other.** Questions to
   explore: what happens when one faction is smarter, and can a faction learn *not* to exterminate
   its prey (the RPS paradox)? This needs self-play against a pool of older opponents, because
